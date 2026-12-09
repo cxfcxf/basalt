@@ -25,7 +25,11 @@
 #define GGML_COMMON_IMPL_CUDA
 #include "basalt/ggml/ggml_common.h"
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
+#if defined(BASALT_PEER_AMPERE)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 860
+#error "the MMQ kernels are built for compute capability 8.6 (an Ampere peer), 8.9 (an Ada peer) and 12.0 only"
+#endif
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
 #error "the MMQ kernels are built for compute capability 8.9 (an Ada peer) and 12.0 only"
 #endif
 

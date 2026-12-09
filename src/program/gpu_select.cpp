@@ -178,9 +178,17 @@ bool gpu_main_supported(const GpuCard& c) { return c.cc_major == 0 || core::cuda
 // sm_89 (Ada) is the one older architecture the peer kernels can be compiled for (when built with PEER_ADA);
 // a peer card of any other pre-Blackwell arch (or an sm_89 card without PEER_ADA) is rejected here
 // rather than failing later with 'no kernel image' at the first peer launch.
+// an older peer architecture this build compiles the peer kernels for: sm_89 (PEER_ADA), and sm_86 with PEER_AMPERE
+static bool older_peer_arch(int major, int minor) {
+#if defined(BASALT_PEER_AMPERE)
+    if (major == 8 && minor == 6) return true;
+#endif
+    return major == 8 && minor == 9;
+}
+
 bool gpu_peer_supported(const GpuCard& c) {
 #if defined(BASALT_PEER_ADA)
-    return c.cc_major == 0 || core::cuda_cc_is_ours(c.cc_major, c.cc_minor) || (c.cc_major == 8 && c.cc_minor == 9);
+    return c.cc_major == 0 || core::cuda_cc_is_ours(c.cc_major, c.cc_minor) || older_peer_arch(c.cc_major, c.cc_minor);
 #else
     return c.cc_major == 0 || core::cuda_cc_is_ours(c.cc_major, c.cc_minor);
 #endif
@@ -264,7 +272,7 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
     for (size_t idx = 1; known && idx < count; ++idx) {
         const GpuCard& g = visible[(size_t) c.cards[idx]];
         const std::string who = gpu_label(visible, c.cards[idx]);
-        const bool ada = g.cc_major == 8 && g.cc_minor == 9;
+        const bool ada = older_peer_arch(g.cc_major, g.cc_minor);
         if (mode == GpuMode::Peer) {
             if (!gpu_peer_supported(g))
                 return refuse("gpu-mode peer: " + who + " is " + arch_name(g) +
@@ -297,7 +305,7 @@ std::string check_gpu_modes(const GpuChoice& c, const std::string& model, const 
     // an sm_89 peer (a -DPEER_ADA=ON build) runs only the peer kernels that build compiles for it
     for (size_t i = 1; c.mode == GpuMode::Peer && !m.peer_ada && i < c.cards.size(); ++i) {
         const int k = c.cards[i];
-        if (k >= 0 && (size_t) k < visible.size() && visible[(size_t) k].cc_major == 8 && visible[(size_t) k].cc_minor == 9)
+        if (k >= 0 && (size_t) k < visible.size() && older_peer_arch(visible[(size_t) k].cc_major, visible[(size_t) k].cc_minor))
             return "gpu-mode peer: " + gpu_label(visible, k) + " is " + arch_name(visible[(size_t) k]) + "; " + model + " runs peer on " + core::cuda_cc_name() + " cards";
     }
     return {};
