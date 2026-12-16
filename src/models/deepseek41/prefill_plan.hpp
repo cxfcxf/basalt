@@ -101,6 +101,19 @@ inline uint64_t chunk_bytes(const Dims& d, int chunk, int tokens) {
     return workspace_bytes(d, chunk) + (d.stq_dq_bytes == 0 && pairs >= kAheadPairs ? ahead_bytes(d) : 0);
 }
 
+/// Set aside the normal grid chunk unless it would cap a requested conversation.
+/// The prompt path already halves the chunk to fit. Keep its full margin even at
+/// the smallest chunk and increase the budget only as far as the conversation.
+inline uint64_t pool_budget(const Dims& d, uint64_t free, uint64_t reserve, uint64_t conversation) {
+    const auto room = [&](int chunk) {
+        const uint64_t keep = reserve + chunk_bytes(d, chunk, kGridChunk) + kMargin;
+        return free > keep ? free - keep : 0;
+    };
+    const uint64_t normal = room(kGridChunk);
+    if (normal >= conversation) return normal;
+    return std::min(conversation, room(kMinChunk));
+}
+
 /// The largest chunk a prompt of `tokens` can use (halving from `max_chunk`, never below `min_chunk`) that leaves `margin` free.
 inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int tokens, int max_chunk = kMaxChunk, int min_chunk = kMinChunk) {
     Fit f;

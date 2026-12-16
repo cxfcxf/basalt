@@ -45,6 +45,18 @@ int main() {
     CHECK(stage_rows(6, 2048) == 2048 * 6 && stage_rows(6, 16384) == kStageRows);
     CHECK(fixed_bytes(d, 1024) < fixed_bytes(d, 4096));
 
+    {
+        const uint64_t full = GiB, reserve = GiB / 4;
+        const uint64_t small = chunk_bytes(d, kMinChunk, kGridChunk) + kMargin + reserve;
+        const uint64_t grid = chunk_bytes(d, kGridChunk, kGridChunk) + kMargin + reserve;
+        CHECK(pool_budget(d, grid + 7, reserve, 0) == 7);
+        CHECK(pool_budget(d, grid + full + 7, reserve, full) == full + 7);
+        CHECK(pool_budget(d, small + full, reserve, full) == full);
+        CHECK(pool_budget(d, small + full - 1, reserve, full) == full - 1);
+        CHECK(pool_budget(d, small - 1, reserve, full) == 0);
+        CHECK(plan_chunk(d, small - reserve, kMargin, kGridChunk).chunk == kMinChunk);
+    }
+
     constexpr int kLong = 1 << 20;   // tokens of a prompt longer than any chunk
     // plenty of memory: the full chunk
     Fit f = plan_chunk(d, 24 * GiB, kMargin, kLong);

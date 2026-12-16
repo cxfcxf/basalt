@@ -99,13 +99,17 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // leave above the reserve and a long chunk's prompt workspaces) and what the tier's least placement leaves
     if (p.why.empty()) {
         const uint64_t free_now = c.free > c.weights ? c.free - c.weights : 0;
-        const uint64_t keep = c.reserve + prefillp::chunk_bytes(m.prompt_dims(), prefillp::kGridChunk, prefillp::kGridChunk) + prefillp::kMargin;
-        std::vector<model::KvFloorLaid> laid;
-        const uint64_t slots = (uint64_t) (std::max(req.sessions, 1) - 1) * m.slot_buffer_bytes(0);   // out of the budget, as the start takes them
-        p.why = model::plan_kv_floor(req.kv_floor, {{m.kv_floor_shape(0), free_now > c.kv ? free_now - c.kv : 0, free_now > keep ? free_now - keep : 0,
-                                                     slots, c.kv}},
-                                     laid);
-        model::lay_kv_floor(c, laid[0], &t);
+        const auto shape = m.kv_floor_shape(0);
+        const uint64_t slots = (uint64_t) (std::max(req.sessions, 1) - 1) * m.slot_buffer_bytes(0);
+        const uint64_t pool_need = req.elastic_expert_cache ? shape.plan.conv(want) + slots : 0;
+        const uint64_t budget = prefillp::pool_budget(m.prompt_dims(), free_now, c.reserve, pool_need);
+        if (budget < pool_need) {
+            p.why = "deepseek41: the KV pool cannot fit one full context beside the smallest prompt chunk";
+        } else {
+            std::vector<model::KvFloorLaid> laid;
+            p.why = model::plan_kv_floor(req.kv_floor, {{shape, free_now > c.kv ? free_now - c.kv : 0, budget, slots, c.kv}}, laid);
+            model::lay_kv_floor(c, laid[0], &t);
+        }
     }
     for (const core::ExpertTierSpec::Layer& l : spec.layers) t.blob.push_back(l.blob_bytes);
     t.n_expert = g.n_expert;
