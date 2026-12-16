@@ -1,5 +1,5 @@
 diff --git a/data/flags.toml b/data/flags.toml
-index 1354e4401..8a088027d 100644
+index 1354e4401..75eb5f892 100644
 --- a/data/flags.toml
 +++ b/data/flags.toml
 @@ -233,6 +233,9 @@ dmtp-weights.help = "the dmtp drafter's projections: nvfp4 (default) or bf16 (an
@@ -7,32 +7,32 @@ index 1354e4401..8a088027d 100644
  draft-vocab.help = "the token list the DFlash 2 drafter scores (default: the model's list shipped in\ndata/draft-vocab; none = the whole vocabulary)"
  draft-vocab.doc = {type = "file or `none`", default = "the shipped `data/draft-vocab/inkling2-dflash2.txt`", text = "Inkling 2 Mini only. The token list the DFlash 2 drafter scores; `none` scores the whole vocabulary."}
 +elastic-expert-cache.flag = {models = ["deepseek41"]}
-+elastic-expert-cache.help = "let the growing DeepSeek KV cache borrow space from expert copies on the main GPU in peer mode"
-+elastic-expert-cache.doc = {type = "boolean", default = "off", text = "DeepSeek with GPU mode peer and automatic cache sizing. The main GPU can use up to one slot per layer of future KV space for temporary expert copies. The KV cache can reclaim that space as the conversation grows. Long prompts may use smaller chunks to leave room for a full conversation. All routed experts still run. Use with the drafter on the main GPU."}
++elastic-expert-cache.help = "let DeepSeek in peer mode reach its full context by reserving a smaller prompt chunk when needed"
++elastic-expert-cache.doc = {type = "boolean", default = "off", text = "DeepSeek with GPU mode peer and automatic cache sizing. When the usual 4096-token prompt workspace would leave no room for one full-context conversation, reserve the smallest prompt chunk instead, so the full context loads. Long prompts may then read in smaller chunks. The expert tier keeps the whole KV reserve free; all routed experts still run. Use with the drafter on the main GPU."}
  draft-experts.flag = {value = "N", type = "int", default = 32, models = ["deepseek41", "ernie55"]}
  draft-experts.help = "a DSpark drafter's experts per stage, by model (docs/configuration): one that keeps\nthe N most routed by the shipped ranking takes 32, 64, 96 or 128 (default {default}; 0 = all);\none that caches hot experts on the main card takes its slots, 0 to 128 (more is 128;\ndefault and any negative N: sized by the card's free VRAM)"
  draft-experts.doc = {type = "DeepSeek: 32, 64, 96, 128, or 0; ERNIE-5.5-Flash: 0 to 128", default = "DeepSeek 32; ERNIE-5.5-Flash sized by the main card's free VRAM", text = "DeepSeek and ERNIE-5.5-Flash. DeepSeek: experts each drafter stage keeps (`0` = all 128). ERNIE-5.5-Flash: hot drafter experts each stage caches on the main card (`0`: none; a larger value is 128; a negative one is the default)."}
 diff --git a/docs/configuration/basalt_config.schema.json b/docs/configuration/basalt_config.schema.json
-index 5c16fbb60..d2b31d57a 100644
+index 5c16fbb60..e66cb1f26 100644
 --- a/docs/configuration/basalt_config.schema.json
 +++ b/docs/configuration/basalt_config.schema.json
 @@ -168,6 +168,7 @@
      "drafter": {"enum": ["mtp", "dflash2", "dmtp"], "description": "A pack with both an MTP and a DFlash 2 block drafter (Qwen4-35B-A3B): which one drafts. `dmtp`: the MTP drafts the first token and a DFlash 2 block the rest behind it. `dmtp` and `dflash2` do not run with a layer split."},
      "dmtp-weights": {"enum": ["bf16", "nvfp4"], "description": "the dmtp drafter's projections: nvfp4 (default) or bf16 (an A/B arm)"},
      "draft-vocab": {"type": ["string", "number"], "description": "Inkling 2 Mini only. The token list the DFlash 2 drafter scores; `none` scores the whole vocabulary."},
-+    "elastic-expert-cache": {"type": "boolean", "description": "DeepSeek with GPU mode peer and automatic cache sizing. The main GPU can use up to one slot per layer of future KV space for temporary expert copies. The KV cache can reclaim that space as the conversation grows. Long prompts may use smaller chunks to leave room for a full conversation. All routed experts still run. Use with the drafter on the main GPU."},
++    "elastic-expert-cache": {"type": "boolean", "description": "DeepSeek with GPU mode peer and automatic cache sizing. When the usual 4096-token prompt workspace would leave no room for one full-context conversation, reserve the smallest prompt chunk instead, so the full context loads. Long prompts may then read in smaller chunks. The expert tier keeps the whole KV reserve free; all routed experts still run. Use with the drafter on the main GPU."},
      "draft-experts": {"type": ["string", "number"], "description": "DeepSeek and ERNIE-5.5-Flash. DeepSeek: experts each drafter stage keeps (`0` = all 128). ERNIE-5.5-Flash: hot drafter experts each stage caches on the main card (`0`: none; a larger value is 128; a negative one is the default)."},
      "relaxed-drafting": {"type": ["boolean", "string", "number"], "description": "Flash-Next only. **Changes output.** Under sampling, keeps a draft the model gives probability P or more. Greedy, `logit_bias`, JSON and tool calls stay exact. [precision](../precision/qwen38-flash-next.md#relaxed-drafting)"},
      "route-tail-skip": {"type": ["boolean", "string", "number"], "description": "Flash-Next, Qwen4-35B-A3B, DeepSeek, Hy4-flash and ERNIE-5.5-Flash. **Changes output.** Skips experts no GPU holds when they rank R or lower in every window entry; alone, R is k-1. Flash-Next and Qwen4-35B-A3B: needs the device MoE tail. [precision](../precision/qwen38-flash-next.md#lossy-routing-flags)"},
 diff --git a/docs/configuration/index.md b/docs/configuration/index.md
-index 547b5652e..d1b10dbb9 100644
+index 547b5652e..a59ff5d97 100644
 --- a/docs/configuration/index.md
 +++ b/docs/configuration/index.md
 @@ -191,6 +191,7 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
  | `spec` | engine | integer | 8 (MTP), 6 (DeepSeek DSpark / Hy4 DFly2), 16 (Qwen3.8-27B), 8 (Inkling 2 Mini / ERNIE-5.5 DSpark), else 0 | Verify windows of at most N tokens (Qwen3.8-27B: up to 16). `0` or `1` turns it off. |
  | `drafter` | engine | `dmtp`, `dflash2`, `mtp` | `dmtp` on one card or beside a peer when the pack has its section, else `dflash2` there; `mtp` with a layer split | A pack with both an MTP and a DFlash 2 block drafter (Qwen4-35B-A3B): which one drafts. `dmtp`: the MTP drafts the first token and a DFlash 2 block the rest behind it. `dmtp` and `dflash2` do not run with a layer split. |
  | `draft-vocab` | engine | file or `none` | the shipped `data/draft-vocab/inkling2-dflash2.txt` | Inkling 2 Mini only. The token list the DFlash 2 drafter scores; `none` scores the whole vocabulary. |
-+| `elastic-expert-cache` | engine | boolean | off | DeepSeek with GPU mode peer and automatic cache sizing. The main GPU can use up to one slot per layer of future KV space for temporary expert copies. The KV cache can reclaim that space as the conversation grows. Long prompts may use smaller chunks to leave room for a full conversation. All routed experts still run. Use with the drafter on the main GPU. |
++| `elastic-expert-cache` | engine | boolean | off | DeepSeek with GPU mode peer and automatic cache sizing. When the usual 4096-token prompt workspace would leave no room for one full-context conversation, reserve the smallest prompt chunk instead, so the full context loads. Long prompts may then read in smaller chunks. The expert tier keeps the whole KV reserve free; all routed experts still run. Use with the drafter on the main GPU. |
  | `draft-experts` | engine | DeepSeek: 32, 64, 96, 128, or 0; ERNIE-5.5-Flash: 0 to 128 | DeepSeek 32; ERNIE-5.5-Flash sized by the main card's free VRAM | DeepSeek and ERNIE-5.5-Flash. DeepSeek: experts each drafter stage keeps (`0` = all 128). ERNIE-5.5-Flash: hot drafter experts each stage caches on the main card (`0`: none; a larger value is 128; a negative one is the default). |
  | `suffix-draft` | engine | tokens | 3 (`0` = the drafter only) | Every model but GLM. Prompt lookup: fill a window from an earlier repeat of at least N tokens. Its index takes host RAM by `max-context`: 64 MiB per slot at 262,144 tokens. |
  | `mtp-max-t` | engine | integer | 0 (= `spec`) | Flash-Next only. Caps the MTP's own windows. |
@@ -49,13 +49,13 @@ index b8da40ae1..a58bdd12d 100644
      std::string profile_dir;          ///< the engine's data/profiles, where a model finds the files its name keys
      int draft_experts = 32;           ///< the drafter's routed experts each stage keeps (0: all)
 diff --git a/include/basalt/model/flag_table.inc b/include/basalt/model/flag_table.inc
-index d473096d3..e8fcf1fcb 100644
+index d473096d3..909c9ff1b 100644
 --- a/include/basalt/model/flag_table.inc
 +++ b/include/basalt/model/flag_table.inc
 @@ -1,5 +1,5 @@
  // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
 -// table sha256 2fa0636827cfad22b054f681188853ff34db4325f49360eff348bec3b1bd6274
-+// table sha256 f2da4c2d8b66d4932b7a8ac8fcffdbe0fc257970748baf8e1ad6d778f8cc340e
++// table sha256 2a7492b6b7efc438c7953cf331eb805ba4a1db9eaff414205b779499d135e03c
  // models sha256 27409313a9addd8fc6878fe9d43672ffdec8bb84d9696dfe6da0c7adc59bfab1
  //
  // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -107,50 +107,6 @@ index 064b62cfa..84c885fb1 100644
          const bool meta = opened && file.load_meta(err);
          const core::Json* kv = meta ? file.meta().get("gguf_kv") : nullptr;
          const core::Json* geo = meta ? file.meta().get("geometry") : nullptr;
-diff --git a/src/models/deepseek41/context_policy.hpp b/src/models/deepseek41/context_policy.hpp
-index b6f79d197..04d316677 100644
---- a/src/models/deepseek41/context_policy.hpp
-+++ b/src/models/deepseek41/context_policy.hpp
-@@ -103,6 +103,12 @@ inline uint64_t context_bytes(int64_t positions, const std::vector<int>& ratios,
-     return cache_bytes(positions, ratios, f) + workspace_bytes(positions);
- }
- 
-+/// Let temporary expert copies use at most one slot per layer of future KV growth.
-+/// The indexer's workspace and the initial cache rows must always fit separately.
-+inline uint64_t copy_kv_reserve(uint64_t full, uint64_t fixed, uint64_t one_each) {
-+    return full - std::min(one_each, full > fixed ? full - fixed : 0);
-+}
-+
- struct Plan {
-     int64_t context = 0;   ///< the context the engine runs with; 0 when refused
-     std::string error;     ///< set when refused
-diff --git a/src/models/deepseek41/context_policy_test.cpp b/src/models/deepseek41/context_policy_test.cpp
-index 62a4eb890..3bb56881f 100644
---- a/src/models/deepseek41/context_policy_test.cpp
-+++ b/src/models/deepseek41/context_policy_test.cpp
-@@ -52,6 +52,22 @@ int main() {
-     CHECK(cache_bytes(1000000, ratios, F8) < 3ull * 184 * 1000000 + 368ull * 1000000 + 16384);
-     CHECK(cache_bytes(1000000, ratios, F16) > 3ull * 640 * 1000000 + 1280ull * 1000000 - 16384);
-     CHECK(cache_bytes(1000000, ratios, F16) < 3ull * 640 * 1000000 + 1280ull * 1000000 + 16384);
-+    // Peer mode, one routed expert slot per layer can be lent. Keep the six-slot
-+    // startup check and leave the full-context KV size unchanged.
-+    {
-+        constexpr uint64_t MiB = 1ull << 20;
-+        const uint64_t full = context_bytes(kNative, ratios, F8);
-+        const uint64_t fixed = workspace_bytes(kNative) + cache_bytes(0, ratios, F8);
-+        const uint64_t one = 556 * MiB;
-+        const uint64_t room = (4740 - 896) * MiB;
-+        const uint64_t start = copy_kv_reserve(full, fixed, one);
-+        CHECK((room - full) / one == 5 && (room - start) / one == 6);
-+        CHECK(start + one == full);
-+        CHECK(copy_kv_reserve(full, fixed, 0) == full);
-+        CHECK(copy_kv_reserve(full, fixed, full) == fixed);
-+        CHECK(copy_kv_reserve(fixed, fixed, one) == fixed);
-+        CHECK(copy_kv_reserve(0, fixed, one) == 0);
-+    }
-     CHECK(cache_bytes(0, {}, F8) == 0);
-     CHECK(cell_format(F8) == 1 && cell_format(F16) == 0);
-     CacheFormat f = F16;
 diff --git a/src/models/deepseek41/memory_plan.cpp b/src/models/deepseek41/memory_plan.cpp
 index 27bc33f50..f9af75ef4 100644
 --- a/src/models/deepseek41/memory_plan.cpp
@@ -181,27 +137,10 @@ index 27bc33f50..f9af75ef4 100644
      for (const core::ExpertTierSpec::Layer& l : spec.layers) t.blob.push_back(l.blob_bytes);
      t.n_expert = g.n_expert;
 diff --git a/src/models/deepseek41/model.cpp b/src/models/deepseek41/model.cpp
-index 20485ae84..64b5e38fa 100644
+index 20485ae84..c2b8d3139 100644
 --- a/src/models/deepseek41/model.cpp
 +++ b/src/models/deepseek41/model.cpp
-@@ -190,6 +190,16 @@ uint64_t DsModel::context_bytes(int card) const {
-     return ctxp::context_bytes(context(), ratios, cache_format_);
- }
- 
-+// Only temporary copies can lend their backing to ensure_positions(). The dry run
-+// and the loader share this reserve. Homes and the full KV pool stay unchanged.
-+uint64_t DsModel::copy_kv_reserve(int card, uint64_t caches) const {
-+    if (!tiers_.elastic_expert_cache || card != 0 || gpus_.mode != program::GpuMode::Peer) return caches;
-+    uint64_t one_each = 0;
-+    for (const ExpertLayer& e : pack_.experts) one_each += e.total_bytes(pack_.geo.n_expert) / pack_.geo.n_expert;
-+    const uint64_t fixed = ctxp::workspace_bytes(context()) + ctxp::cache_bytes(0, cache_ratios(pack_.geo), cache_format_);
-+    return ctxp::copy_kv_reserve(caches, fixed, one_each);
-+}
-+
- int64_t DsModel::keep_positions(int64_t backed) const {
-     return prefillp::keep_positions(backed, cache_ratios(pack_.geo), cache_format_);
- }
-@@ -786,9 +796,14 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
+@@ -786,9 +786,14 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
      for (int c = 0; r.ok() && c < cards(); ++c) {
          uint64_t free_b = 0;
          if (!card_free(c, free_b)) break;
@@ -219,33 +158,6 @@ index 20485ae84..64b5e38fa 100644
      }
      // --kv-pool full|N: each card's floor is held now, before the expert tier takes what the card has left
      // (a floor that does not fit is refused once the slots are made, with the count of tokens every card fits)
-diff --git a/src/models/deepseek41/model.hpp b/src/models/deepseek41/model.hpp
-index 42532b625..71343d259 100644
---- a/src/models/deepseek41/model.hpp
-+++ b/src/models/deepseek41/model.hpp
-@@ -206,6 +206,7 @@ public:
-     VisionBlas& vision_blas() const { return vision_blas_; }
- 
- private:
-+    uint64_t copy_kv_reserve(int card, uint64_t caches) const;
-     // ---- gpu-mode split: the layer split's hooks (model/split_hooks.hpp)
-     model::SplitSpec split_spec(const model::GpuCards& c) const override;
-     bool split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) override;
-diff --git a/src/models/deepseek41/ops_kernels.cpp b/src/models/deepseek41/ops_kernels.cpp
-index e213e37eb..a508a88a2 100644
---- a/src/models/deepseek41/ops_kernels.cpp
-+++ b/src/models/deepseek41/ops_kernels.cpp
-@@ -483,8 +483,8 @@ core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
-     // the caches of one full-context conversation grow into the reserve beside the copies (the slots' caches beside it
-     // come from the KV pool as they grow, the tier giving its copies way); a prompt borrows the copies; a card of a
-     // split counts only its own layers' caches, and the image encoder opens with the first card's tier alone
--    r.copies = caches + mod_room;
--    r.caches = caches;
-+    r.caches = copy_kv_reserve(card, caches);
-+    r.copies = r.caches + mod_room;
-     // beside the homes a prompt keeps the full context's caches and a kHomeChunk chunk, and a shorter prompt (whose
-     // caches are small) the largest chunk the context allows
-     const uint64_t prompt_room = std::max(caches + prefillp::workspace_bytes(d, prefillp::kHomeChunk),
 diff --git a/src/models/deepseek41/ops_kernels_attn.cpp b/src/models/deepseek41/ops_kernels_attn.cpp
 index 093f56ef4..8e86c5ff0 100644
 --- a/src/models/deepseek41/ops_kernels_attn.cpp
@@ -309,14 +221,14 @@ index 912e090f2..88959b17a 100644
      // plenty of memory: the full chunk
      Fit f = plan_chunk(d, 24 * GiB, kMargin, kLong);
 diff --git a/src/program/cli/flag_help.inc b/src/program/cli/flag_help.inc
-index 561032f68..9c6e4780d 100644
+index 561032f68..65c8af3cc 100644
 --- a/src/program/cli/flag_help.inc
 +++ b/src/program/cli/flag_help.inc
 @@ -127,6 +127,7 @@
  "  --dmtp-weights FORMAT  the dmtp drafter's projections: nvfp4 (default) or bf16 (an A/B arm)\n"
  "  --draft-vocab FILE   the token list the DFlash 2 drafter scores (default: the model's list shipped in\n"
  "                       data/draft-vocab; none = the whole vocabulary)\n"
-+"  --elastic-expert-cache  let the growing DeepSeek KV cache borrow space from expert copies on the main GPU in peer mode\n"
++"  --elastic-expert-cache  let DeepSeek in peer mode reach its full context by reserving a smaller prompt chunk when needed\n"
  "  --draft-experts N    a DSpark drafter's experts per stage, by model (docs/configuration): one that keeps\n"
  "                       the N most routed by the shipped ranking takes 32, 64, 96 or 128 (default 32; 0 = all);\n"
  "                       one that caches hot experts on the main card takes its slots, 0 to 128 (more is 128;\n"

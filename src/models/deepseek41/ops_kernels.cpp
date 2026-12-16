@@ -483,8 +483,8 @@ core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
     // the caches of one full-context conversation grow into the reserve beside the copies (the slots' caches beside it
     // come from the KV pool as they grow, the tier giving its copies way); a prompt borrows the copies; a card of a
     // split counts only its own layers' caches, and the image encoder opens with the first card's tier alone
-    r.caches = copy_kv_reserve(card, caches);
-    r.copies = r.caches + mod_room;
+    r.copies = caches + mod_room;
+    r.caches = caches;
     // beside the homes a prompt keeps the full context's caches and a kHomeChunk chunk, and a shorter prompt (whose
     // caches are small) the largest chunk the context allows
     const uint64_t prompt_room = std::max(caches + prefillp::workspace_bytes(d, prefillp::kHomeChunk),
