@@ -296,6 +296,7 @@ private:
     template <class F>
     bool run_graph(cudaGraphExec_t& exec, F&& body) {
         if (!exec) {
+            if (graph_oom_) return body();   // no more capture attempts until the next window
             if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed) != cudaSuccess)
                 return fail("cannot begin a graph capture");
             const bool ok = body();
@@ -307,6 +308,15 @@ private:
             }
             const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority);
             cudaGraphDestroy(g);
+            if (ci == cudaErrorMemoryAllocation && m_.tiers().elastic_expert_cache) {
+                // Capture recorded the body without executing it. Run it once on the
+                // original streams and defer any tier changes to a window boundary.
+                exec = nullptr;
+                (void) cudaGetLastError();
+                basalt::log::warn("basalt deepseek41", "elastic expert cache: graph allocation failed, running directly until the next window");
+                graph_oom_ = true;
+                return body();
+            }
             if (ci != cudaSuccess) return fail(std::string("graph instantiate: ") + cudaGetErrorString(ci));
         }
         DS_CUDA(core::window_sync::timed_graph_launch(exec, stream_));
@@ -314,6 +324,11 @@ private:
     }
 
     int graph_row(int T) const { return T - 1; }
+    cudaGraphExec_t& head_graph(int il, bool with_prev_tail, int T) {
+        const size_t lossy = lossy_ ? (size_t) g_.n_layers * 2 * kMaxWindow : 0;
+        return head_g_[lossy + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)];
+    }
+    bool prepare_graph_room(int T);
     bool run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T = 1);
     bool run_tail(int il, int64_t pos, int T = 1) {
         return run_graph(tail_g_[(size_t) graph_row(T) * g_.n_layers + il], [&]() { return enqueue_tail(il, pos, stream_, T); });
@@ -381,6 +396,7 @@ private:
 
     DsModel& m_;
     const Geometry& g_;
+    bool graph_oom_ = false;   // a later layer needs another capture attempt
     std::vector<cudaGraphExec_t> head_g_, tail_g_;
     core::ExpertTier* lossy_ = nullptr;   ///< in a decode window with --route-tail-skip / --route-prior on: the tier
     static constexpr int kHistoryCap = 4096;

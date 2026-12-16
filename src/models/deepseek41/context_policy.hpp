@@ -109,6 +109,13 @@ inline uint64_t copy_kv_reserve(uint64_t full, uint64_t fixed, uint64_t one_each
     return full - std::min(one_each, full > fixed ? full - fixed : 0);
 }
 
+// A new decode width builds a family of layer graphs. Leave room for them
+// above the user's free floor, only while the first window of this width opens.
+constexpr uint64_t kGraphRoom = 256ull << 20;
+inline bool needs_graph_room(uint64_t free, uint64_t floor) {
+    return free < floor || free - floor < kGraphRoom;
+}
+
 struct Plan {
     int64_t context = 0;   ///< the context the engine runs with; 0 when refused
     std::string error;     ///< set when refused
