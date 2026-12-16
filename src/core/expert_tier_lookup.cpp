@@ -775,6 +775,8 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     return started;
 }
 
+bool ExpertTier::main_fetch_busy() const { return fetch_ev_ && cudaEventQuery(fetch_ev_) == cudaErrorNotReady; }
+
 void ExpertTier::await_fetch(cudaStream_t main) { cudaStreamWaitEvent(main, fetch_ev_, 0); }
 
 void ExpertTier::release_fetch(cudaStream_t main) {

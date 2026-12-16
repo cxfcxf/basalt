@@ -1,7 +1,38 @@
 // src/models/deepseek41/ops_kernels_routed.cpp - KernelOps routed and shared experts: window lookup, id waits and the shared-expert graphs.
 #include "models/deepseek41/ops_kernels_internal.hpp"
 
+#include "basalt/log.hpp"
+
+#include <chrono>
+
 namespace basalt::models::deepseek41 {
+
+// Host critical path only. The main and peer copy probes never block the worker.
+void KernelOps::DecodeTrace::joined(int il, core::ExpertTier& tier, core::PeerExperts* peer,
+                                    const core::ExpertTier::Lookup& lk, int n_fetched, Time t0, Time t1, Time t2) {
+    const auto t3 = Clock::now();
+    if (il == 0) *this = {};
+    ids += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    launch += std::chrono::duration<double, std::milli>(t2 - t1).count();
+    cpu += std::chrono::duration<double, std::milli>(t3 - t2).count();
+    main_late += n_fetched && tier.main_fetch_busy();
+    peer_late += peer && peer->fetch_busy();
+    for (int i = 0; i < lk.k; ++i) {
+        if (lk.dev[i]) ++(lk.fetched[i] ? main_fetch : main_hits);
+        else if (lk.peer[i]) ++(lk.fetched[i] ? peer_fetch : peer_hits);
+        else if (!lk.dropped[i]) ++host;
+    }
+}
+
+void KernelOps::DecodeTrace::done(bool last, int width, core::ExpertTier& tier, int n_fetched, Time t4) {
+    peer_ms += std::chrono::duration<double, std::milli>(Clock::now() - t4).count();
+    main_tail += n_fetched && tier.main_fetch_busy();
+    if (last)
+        basalt::log::info("basalt deepseek41", "elastic decode: T=%d main=%d peer=%d cpu=%d fetch=%d/%d "
+                          "late=%d/%d tail=%d ids_ms=%.3f submit_ms=%.3f cpu_ms=%.3f peer_ms=%.3f",
+                          width, main_hits, peer_hits, host, main_fetch, peer_fetch,
+                          main_late, peer_late, main_tail, ids, launch, cpu, peer_ms);
+}
 
 // The routed experts of a window. The tier is asked once per distinct expert of the window; each card runs what it holds
 // over every row that routed to it, the CPU does the same for the rest.
@@ -35,7 +66,10 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         if (!peer->arm(limited, h_x_, T, K, core::policy::peer_groups(T), err)) return false;
         armed.peer = peer;
     }
+    using Clock = std::chrono::steady_clock;
+    const auto t0 = trace_decode_ ? Clock::now() : Clock::time_point{};
     await_ids(st, T * K);
+    const auto t1 = trace_decode_ ? Clock::now() : Clock::time_point{};
     // the window's distinct experts, each with its entries in row order (start: the entries' ranges, CSR)
     int32_t uniq[core::ExpertTier::kMaxK];
     int nu = 0;
@@ -273,6 +307,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     }
     weighted_sum_window(rp, w, T, K, n, out, stream, shared_out);
     // the CPU's share ran while the GPU works; its rows land in their rows
+    const auto t2 = trace_decode_ ? Clock::now() : Clock::time_point{};
     if (cpu) join.now();
     if (reading) {
         if (!tier_->await_reads(err)) return false;
@@ -280,9 +315,12 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         join.tier = tier_.get();
         join.now();
     }
+    if (trace_decode_) decode_trace_.joined(il, *tier_, peer, lk, n_fetched, t0, t1, t2);
     if (cpu || reading) tier_->promote(tl, lk);
+    const auto t4 = trace_decode_ ? Clock::now() : Clock::time_point{};
     if (peer && !peer->finish(nullptr, err)) return false;
     jw.raise();
+    if (trace_decode_) decode_trace_.done(il + 1 == g_.n_layers, T, *tier_, n_fetched, t4);
     tier_->mark_gap(st);   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
     tier_->pump(-1, 2 + T);
     for (int r = 0; r < T * K; ++r) h_ids_[r] = kIdPending;
@@ -347,8 +385,11 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         if (!peer->arm(limited, h_x_, 1, K, core::policy::peer_groups(1), err)) return false;
         armed.peer = peer;
     }
+    using Clock = std::chrono::steady_clock;
+    const auto t0 = trace_decode_ ? Clock::now() : Clock::time_point{};
     if (shared_out) await_ids(st, K);
     else core::window_sync::host_sync(st);
+    const auto t1 = trace_decode_ ? Clock::now() : Clock::time_point{};
     core::ExpertTier::Lookup lk;
     if (!tier_->lookup(tl, h_ids_, K, lk, err)) return false;
     const int n_fetched = tier_->fetch(tl, lk);
@@ -559,6 +600,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     }
     weighted_sum_row_ptrs(rp, w, K, g_.n_embd, out, stream, shared_out);
     // the CPU's share ran while the GPU works; its rows land in the router index's row
+    const auto t2 = trace_decode_ ? Clock::now() : Clock::time_point{};
     if (cpu) join.now();
     if (reading) {
         if (!tier_->await_reads(err)) return false;
@@ -566,9 +608,12 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         join.tier = tier_.get();
         join.now();
     }
+    if (trace_decode_) decode_trace_.joined(il, *tier_, peer, lk, n_fetched, t0, t1, t2);
     if (cpu || reading) tier_->promote(tl, lk);
+    const auto t4 = trace_decode_ ? Clock::now() : Clock::time_point{};
     if (peer && !peer->finish(nullptr, err)) return false;
     jw.raise();
+    if (trace_decode_) decode_trace_.done(il + 1 == g_.n_layers, 1, *tier_, n_fetched, t4);
     tier_->mark_gap(st);
     tier_->pump(-1, 3);
     for (int k = 0; k < K; ++k) h_ids_[k] = kIdPending;
