@@ -96,6 +96,8 @@ public:
         : m_(m), g_(m.geo()), ops_(ops), cap_(cap), device_(m.card_device(card)), tier_lo_(m.tier_lo(card)) {}
     // prefill_ffn.cpp
     ~PrefillFfnImpl() override;
+    float* shared_rows() const override { return compact_ ? rows_ : nullptr; }
+    bool compact_ = false;
     bool init(std::string& err);
     void chunk_layers(const std::vector<int>& tokens) override;
     void prepare_routed(int il, int T, const int32_t* ids, void* stream) override;

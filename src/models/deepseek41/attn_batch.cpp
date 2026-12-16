@@ -78,13 +78,19 @@ public:
             if (f.host) cudaFreeHost(f.host);
     }
 
-    bool init(std::string& err) {
+    bool init(std::string& err, void* scratch) {
         namespace mmq = basalt::prefill::mmq;
         const size_t C = (size_t) cap_, S = kSub;
         const Sizes z = sizes(c_.format);
-        bool ok = alloc(&xq_, z.xq) && alloc(&kvraw_, z.kvraw) && alloc(&qr_, z.qr) && alloc(&q_, z.q) &&
-                  alloc(&attn_, z.attn) && alloc(&oa_, z.oa) && alloc(&ident_, z.ident) && alloc(&stage_, z.stage) &&
-                  alloc(&mws_, z.mws) && alloc(&cws_, z.cws) && alloc(&iws_, z.iws) &&
+        // Caller owns the scratch. Persistent positions, indices and the staged ring stay separate.
+        if (scratch) {
+            q_ = static_cast<float*>(scratch);
+            attn_ = q_ + z.q / sizeof(float);
+            iws_ = attn_ + z.attn / sizeof(float);
+        }
+        bool ok = alloc(&xq_, z.xq) && alloc(&kvraw_, z.kvraw) && alloc(&qr_, z.qr) && (scratch || alloc(&q_, z.q)) &&
+                  (scratch || alloc(&attn_, z.attn)) && alloc(&oa_, z.oa) && alloc(&ident_, z.ident) && alloc(&stage_, z.stage) &&
+                  alloc(&mws_, z.mws) && alloc(&cws_, z.cws) && (scratch || alloc(&iws_, z.iws)) &&
                   alloc(&d_pos_buf_, 5 * C * 4) && alloc(&ids_, C * kTopK * 4) && alloc(&idn_, C * 4) &&
                   alloc(&cand_, C * kMaxCandBlocks * 4) && alloc(&cand_n_, C * 4) &&
                   cudaHostAlloc((void**) &h_pos_, 5 * C * 4, cudaHostAllocPortable) == cudaSuccess &&
@@ -411,12 +417,17 @@ uint64_t attn_batch_fixed_bytes(CacheFormat format) {
     return z.xq + z.kvraw + z.qr + z.q + z.attn + z.oa + z.ident + z.stage + z.mws + z.cws + z.iws + 2 * z.fixed;
 }
 
+uint64_t attn_batch_scratch_bytes(CacheFormat format) {
+    const Sizes z = sizes(format);
+    return z.q + z.attn + z.iws;
+}
+
 uint64_t attn_batch_token_bytes() { return kTokenBytes; }
 
 std::unique_ptr<AttnBatch> make_attn_batch(const DsModel& model, const AttnCaches& caches, int max_tokens, int max_positions,
-                                           std::string& err) {
+                                           std::string& err, void* scratch) {
     auto p = std::make_unique<Impl>(model, caches, max_tokens, max_positions);
-    if (!p->init(err)) return nullptr;
+    if (!p->init(err, scratch)) return nullptr;
     return p;
 }
 

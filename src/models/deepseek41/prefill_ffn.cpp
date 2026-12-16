@@ -65,6 +65,11 @@ bool PrefillFfnImpl::init(std::string& err) {
     slot_ = host.slot;   // the products step from expert to expert in whole blocks of the layer's two formats
     const size_t K = (size_t) g_.n_used, n = (size_t) g_.n_embd;
     max_rows_ = prefillp::stage_rows(K, cap_);
+    if (m_.tiers().elastic_prefill) {
+        const auto dims = m_.prompt_dims();
+        compact_ = prefillp::compact(dims, cap_);
+        max_rows_ = prefillp::launch_rows(dims, cap_);
+    }
     const size_t E = (size_t) cap_ * K, R = (size_t) max_rows_, ff = (size_t) g_.n_ff_exp;
     const size_t bnd_cap = 2 * (size_t) g_.n_expert + 16;
     // the largest q8 buffer either product reads; xq_tok_ holds the chunk's quantized inputs once per layer.
@@ -79,7 +84,7 @@ bool PrefillFfnImpl::init(std::string& err) {
                            (!has_stq_ || dev(x_f16_, (size_t) cap_ * n * sizeof(uint16_t)))));
     const size_t gu_bytes = R * 2 * ff * 4;
     ok = ok && dev(gu_, gu_bytes);
-    ok = ok && dev(ident_, E * 4) && dev(rows_, E * n * 4) && dev(map_, E * 4) && dev(sbnd_, 8 * 4) &&
+    ok = ok && dev(ident_, E * 4) && dev(rows_, (E + (compact_ ? 5 * (size_t) cap_ : 0)) * n * 4) && dev(map_, E * 4) && dev(sbnd_, 8 * 4) &&
          dev(bnd_all_, bnd_cap * 4);
     if (has_stq_) {
         stq_v8_plan_words_ = (12 * (size_t) g_.n_expert + 16) & ~size_t(1);   // 8-byte aligned per buf

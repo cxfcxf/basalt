@@ -38,6 +38,38 @@ int main() {
     d.n_embd = 5120; d.n_used = 6; d.n_expert = 256; d.n_ff_exp = 2304; d.engram_cols = 8 * 256;
     d.expert_blob_bytes = 6ull << 20;
 
+    {
+        constexpr uint64_t MiB = 1ull << 20;
+        Dims a = d;
+        a.attn_scratch_bytes = 416 * MiB;
+        a.attn_fixed_bytes = 480 * MiB;
+        Dims b = a;
+        b.elastic_prefill = true;
+        for (int cap : {256, 512, 1024, 8192, 16384})
+            CHECK(workspace_bytes(b, cap) == workspace_bytes(a, cap));
+        CHECK(launch_rows(b, 4096) == 4096 && launch_rows(b, 2048) == 6144);
+        CHECK(shared_attn_bytes(b, 4096) == 416 * MiB && shared_attn_bytes(b, 2048) == 0);
+        CHECK(workspace_bytes(a, 4096) - workspace_bytes(b, 4096) ==
+              736 * MiB + fixed_bytes(a, 4096) - fixed_bytes(b, 4096));
+        CHECK(workspace_bytes(a, 2048) - workspace_bytes(b, 2048) ==
+              160 * MiB + fixed_bytes(a, 2048) - fixed_bytes(b, 2048));
+        const uint64_t need = chunk_bytes(b, 4096, 900000);
+        CHECK(prompt_margin(b, 4096, need + GiB, 0, 900000) == GiB);
+        CHECK(prompt_margin(b, 4096, need + 896 * MiB, 0, 900000) == 896 * MiB);
+        CHECK(prompt_margin(b, 4096, need + 895 * MiB, 0, 900000) == 768 * MiB);
+        CHECK(prompt_margin(b, 4096, need, 960 * MiB, 900000) == 960 * MiB);
+        CHECK(prompt_margin(b, 1024, need, 0, 900000) == kMargin);
+        CHECK(prompt_margin(a, 4096, need, 0, 900000) == kMargin);
+        b.attn_scratch_bytes = 480 * MiB;
+        CHECK(shared_attn_bytes(b, 4096) == 480 * MiB);
+        ++b.attn_scratch_bytes;
+        CHECK(shared_attn_bytes(b, 4096) == 0);
+        b.stq_dq_bytes = a.stq_dq_bytes = GiB;
+        CHECK(workspace_bytes(b, 4096) == workspace_bytes(a, 4096));
+        b.stq_dq_bytes = 0;
+        b.n_used = 3;
+        CHECK(!compact(b, 4096));
+    }
     CHECK(per_token_bytes(d) > 0 && fixed_bytes(d, 1024) > 0);
     CHECK(workspace_bytes(d, 8192) - workspace_bytes(d, 4096) == per_token_bytes(d) * 4096);
     // a short chunk's launches hold its rows only; the long ones are capped
