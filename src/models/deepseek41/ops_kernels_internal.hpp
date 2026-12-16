@@ -24,11 +24,13 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
+#include "basalt/core/diag.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -334,6 +336,17 @@ private:
     uint32_t *h_join_ = nullptr, *d_join_ = nullptr;   // the word a layer's weighted sum waits for (mapped)
     int64_t staged_pos_ = -1;
     std::shared_ptr<core::ExpertTier> tier_;
+    struct DecodeTrace {
+        using Clock = std::chrono::steady_clock;
+        using Time = Clock::time_point;
+        void joined(int il, core::ExpertTier& tier, core::PeerExperts* peer, const core::ExpertTier::Lookup& lk,
+                    int n_fetched, Time t0, Time t1, Time t2);
+        void done(bool last, int width, core::ExpertTier& tier, int n_fetched, Time t4);
+        double ids = 0, launch = 0, cpu = 0, peer_ms = 0;
+        int main_hits = 0, peer_hits = 0, host = 0, main_fetch = 0, peer_fetch = 0;
+        int main_late = 0, peer_late = 0, main_tail = 0;
+    } decode_trace_;
+    const bool trace_decode_ = m_.tiers().elastic_decode && !core::diagnostics().draft_log.empty();
     static constexpr int kMaxK = 8;                 // routed experts of a token
     float *sh_g_ = nullptr, *sh_u_ = nullptr, *sh_h_ = nullptr;
     void *sh_q1_ = nullptr, *sh_q2_ = nullptr;

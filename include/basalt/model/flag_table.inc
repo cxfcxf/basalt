@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 86dd85420345984de3006a309635a17c95950626f45858c90f677514eae23715
+// table sha256 de4ef03d809b2b673be8752555876f5e879f6ba304c47d3f5b2762a3ccd52a48
 // models sha256 ddf978cf5d9b0b167416fe91f83a875e193b79a6912acdb76b4f195db56ed846
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -58,6 +58,7 @@ BASALT_FLAG(dump_final_r, "--dump-final-r", String, false, false, 0x1, 0x0, 0, "
 BASALT_FLAG(dump_mixed, "--dump-mixed", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(dump_residual, "--dump-residual", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(dump_routing, "--dump-routing", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(elastic_decode, "--elastic-decode", Switch, false, false, 0x2, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(elastic_expert_cache, "--elastic-expert-cache", Switch, false, false, 0x2, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(elastic_prefill, "--elastic-prefill", Switch, false, false, 0x2, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(eos_ids, "--eos-ids", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
