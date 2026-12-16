@@ -315,6 +315,8 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         max_stq_blob = std::max(max_stq_blob, tl.blob_bytes);
         for (uint64_t b : tl.expert_bytes) max_stq_blob = std::max(max_stq_blob, b);
     }
+    s.elastic_decode = tiers_.elastic_expert_cache && tiers_.elastic_decode && !has_stq_layer &&
+                       s.gpus.mode == program::GpuMode::Peer && s.gpus.cards.size() == 2;
     if (has_stq_layer && s.share_max_tokens > 0) {
         StqPeerPrefill::Dims sp;
         sp.n_embd = g.n_embd;

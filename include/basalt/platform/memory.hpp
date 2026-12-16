@@ -43,6 +43,9 @@ void free_aligned(void* p);
 /// both `enabled` and `defrag` are `always`, any unbudgeted tail receives MADV_NOHUGEPAGE so default faults do not
 /// stall either.
 void advise_hugepages(void* p, uint64_t bytes);
+/// Interleave an untouched, huge-page-aligned allocation over the process's allowed
+/// memory nodes. Keep explicit placement policies. Return 0 if not applied.
+int interleave_ram(void* p, uint64_t bytes);
 /// The opposite hint: base pages for [p, p + bytes) whatever the system default (MADV_NOHUGEPAGE on Linux; no-op on
 /// Windows).
 void advise_no_hugepages(void* p, uint64_t bytes);

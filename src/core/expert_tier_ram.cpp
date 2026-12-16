@@ -6,6 +6,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <algorithm>
 #include <array>
@@ -132,6 +133,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     ram_queued_ = true;
     // the layout: one span per layer, each with its swap spare (or exact compact bytes when ram_compact_[l])
     ram_allocations_.resize((size_t) n_layers_);
+    int stripe_nodes = 0;
     uint64_t ram_total = 0;
     for (int l = 0; l < n_layers_; ++l) {
         if (cover_ <= 0) continue;
@@ -150,6 +152,12 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             return false;
         }
         ram_[(size_t) l] = ram_allocations_[(size_t) l].data();
+        if (s_.elastic_decode && !ram_allocations_[(size_t) l].allocation_pinned()) {
+            const int nodes = platform::interleave_ram(ram_[(size_t) l], ram_allocations_[(size_t) l].capacity());
+            if (l == 0 || nodes != stripe_nodes)
+                basalt::log::info(s_.area.c_str(), "elastic decode: RAM from layer %d, interleave nodes %d", l, nodes);
+            stripe_nodes = nodes;
+        }
     }
     // every expert's blob: into its RAM place, and onto the card that is its home, in the start's pass (the file's
     // share is not read)
