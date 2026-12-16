@@ -108,10 +108,10 @@ index 064b62cfa..84c885fb1 100644
          const core::Json* kv = meta ? file.meta().get("gguf_kv") : nullptr;
          const core::Json* geo = meta ? file.meta().get("geometry") : nullptr;
 diff --git a/src/models/deepseek41/context_policy.hpp b/src/models/deepseek41/context_policy.hpp
-index b6f79d197..04d316677 100644
+index b6f79d197..31ad09bc1 100644
 --- a/src/models/deepseek41/context_policy.hpp
 +++ b/src/models/deepseek41/context_policy.hpp
-@@ -103,6 +103,12 @@ inline uint64_t context_bytes(int64_t positions, const std::vector<int>& ratios,
+@@ -103,6 +103,19 @@ inline uint64_t context_bytes(int64_t positions, const std::vector<int>& ratios,
      return cache_bytes(positions, ratios, f) + workspace_bytes(positions);
  }
  
@@ -121,14 +121,21 @@ index b6f79d197..04d316677 100644
 +    return full - std::min(one_each, full > fixed ? full - fixed : 0);
 +}
 +
++// A new decode width builds a family of layer graphs. Leave room for them
++// above the user's free floor, only while the first window of this width opens.
++constexpr uint64_t kGraphRoom = 256ull << 20;
++inline bool needs_graph_room(uint64_t free, uint64_t floor) {
++    return free < floor || free - floor < kGraphRoom;
++}
++
  struct Plan {
      int64_t context = 0;   ///< the context the engine runs with; 0 when refused
      std::string error;     ///< set when refused
 diff --git a/src/models/deepseek41/context_policy_test.cpp b/src/models/deepseek41/context_policy_test.cpp
-index 62a4eb890..3bb56881f 100644
+index 62a4eb890..30e23eb82 100644
 --- a/src/models/deepseek41/context_policy_test.cpp
 +++ b/src/models/deepseek41/context_policy_test.cpp
-@@ -52,6 +52,22 @@ int main() {
+@@ -52,6 +52,29 @@ int main() {
      CHECK(cache_bytes(1000000, ratios, F8) < 3ull * 184 * 1000000 + 368ull * 1000000 + 16384);
      CHECK(cache_bytes(1000000, ratios, F16) > 3ull * 640 * 1000000 + 1280ull * 1000000 - 16384);
      CHECK(cache_bytes(1000000, ratios, F16) < 3ull * 640 * 1000000 + 1280ull * 1000000 + 16384);
@@ -148,6 +155,13 @@ index 62a4eb890..3bb56881f 100644
 +        CHECK(copy_kv_reserve(fixed, fixed, one) == fixed);
 +        CHECK(copy_kv_reserve(0, fixed, one) == 0);
 +    }
++    // A successful KV allocation can still leave too little for the cold graphs.
++    CHECK(needs_graph_room(0, 0));
++    CHECK(needs_graph_room(100ull << 20, 0));
++    CHECK(!needs_graph_room(708ull << 20, 0));
++    CHECK(needs_graph_room(1, 2));
++    CHECK(needs_graph_room(kGraphRoom + 7, 8));
++    CHECK(!needs_graph_room(kGraphRoom + 8, 8));
      CHECK(cache_bytes(0, {}, F8) == 0);
      CHECK(cell_format(F8) == 1 && cell_format(F16) == 0);
      CacheFormat f = F16;
@@ -308,6 +322,103 @@ index 912e090f2..88959b17a 100644
      constexpr int kLong = 1 << 20;   // tokens of a prompt longer than any chunk
      // plenty of memory: the full chunk
      Fit f = plan_chunk(d, 24 * GiB, kMargin, kLong);
+diff --git a/src/models/deepseek41/session_internal.hpp b/src/models/deepseek41/session_internal.hpp
+index 37634e74c..e48b379b5 100644
+--- a/src/models/deepseek41/session_internal.hpp
++++ b/src/models/deepseek41/session_internal.hpp
+@@ -289,6 +289,7 @@ private:
+     template <class F>
+     bool run_graph(cudaGraphExec_t& exec, F&& body) {
+         if (!exec) {
++            if (graph_oom_) return body();   // no more capture attempts until the next window
+             if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed) != cudaSuccess)
+                 return fail("cannot begin a graph capture");
+             const bool ok = body();
+@@ -300,6 +301,15 @@ private:
+             }
+             const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority);
+             cudaGraphDestroy(g);
++            if (ci == cudaErrorMemoryAllocation && m_.tiers().elastic_expert_cache) {
++                // Capture recorded the body without executing it. Run it once on the
++                // original streams and defer any tier changes to a window boundary.
++                exec = nullptr;
++                (void) cudaGetLastError();
++                basalt::log::warn("basalt deepseek41", "elastic expert cache: graph allocation failed, running directly until the next window");
++                graph_oom_ = true;
++                return body();
++            }
+             if (ci != cudaSuccess) return fail(std::string("graph instantiate: ") + cudaGetErrorString(ci));
+         }
+         DS_CUDA(core::window_sync::timed_graph_launch(exec, stream_));
+@@ -307,6 +317,11 @@ private:
+     }
+ 
+     int graph_row(int T) const { return T - 1; }
++    cudaGraphExec_t& head_graph(int il, bool with_prev_tail, int T) {
++        const size_t lossy = lossy_ ? (size_t) g_.n_layers * 2 * kMaxWindow : 0;
++        return head_g_[lossy + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)];
++    }
++    bool prepare_graph_room(int T);
+     bool run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T = 1);
+     bool run_tail(int il, int64_t pos, int T = 1) {
+         return run_graph(tail_g_[(size_t) graph_row(T) * g_.n_layers + il], [&]() { return enqueue_tail(il, pos, stream_, T); });
+@@ -373,6 +388,7 @@ private:
+ 
+     DsModel& m_;
+     const Geometry& g_;
++    bool graph_oom_ = false;   // a later layer needs another capture attempt
+     std::vector<cudaGraphExec_t> head_g_, tail_g_;
+     core::ExpertTier* lossy_ = nullptr;   ///< in a decode window with --route-tail-skip / --route-prior on: the tier
+     static constexpr int kHistoryCap = 4096;
+diff --git a/src/models/deepseek41/session_step.cpp b/src/models/deepseek41/session_step.cpp
+index 7e19af72d..8c32d1fa9 100644
+--- a/src/models/deepseek41/session_step.cpp
++++ b/src/models/deepseek41/session_step.cpp
+@@ -192,9 +192,33 @@ bool Session::enqueue_tail(int il, int64_t pos, void* st, int T) {
+     return true;
+ }
+ 
++// stage_token has mapped KV and finished any reclaim. Before publishing the
++// routing tables, give cold graphs room even if KV itself never had to borrow.
++bool Session::prepare_graph_room(int T) {
++    if (head_graph(0, false, T) && !graph_oom_) return true;
++    graph_oom_ = false;
++    core::ExpertTier* tier = m_.shared_tier().tier.get();
++    if (!tier || !tier->partial_lend()) return true;
++    size_t free = 0, total = 0;
++    DS_CUDA(core::gpu_mem_info(&free, &total));
++    if (!ctxp::needs_graph_room(free, tier->free_floor())) return true;
++    // No graph is being captured and no layer still depends on an expert slot.
++    DS_CUDA(cudaDeviceSynchronize());
++    const int64_t before = tier->slots();
++    // lend() asks for the total free bytes above the floor, not the deficit.
++    const bool lent = tier->lend(ctxp::kGraphRoom);
++    size_t after = 0;
++    DS_CUDA(core::gpu_mem_info(&after, &total));
++    if (!lent || ctxp::needs_graph_room(after, tier->free_floor()))
++        basalt::log::warn("basalt deepseek41", "elastic expert cache: only %zu MiB free for width %d graphs", after >> 20, T);
++    else if (before != tier->slots())
++        basalt::log::info("basalt deepseek41", "elastic expert cache: width %d graphs, %zu to %zu MiB free, %lld to %lld copies",
++                          T, free >> 20, after >> 20, (long long) before, (long long) tier->slots());
++    return true;
++}
++
+ bool Session::run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T) {
+-    const size_t lossy = lossy_ ? (size_t) g_.n_layers * 2 * kMaxWindow : 0;
+-    return run_graph(head_g_[lossy + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)],
++    return run_graph(head_graph(il, with_prev_tail, T),
+                      [&]() { return enqueue_head(il, pos, token, stream_, with_prev_tail, T); });
+ }
+ 
+@@ -269,6 +293,8 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
+         for (int c = 0; c < nc_; ++c)
+             if (!op_[(size_t) c]->stage_token(pos, T, stream_on(c), se)) return fail(se);
+     }
++    if (m_.tiers().elastic_expert_cache && dump_dir_.empty() && op_[0]->graph_capable() && !prepare_graph_room(T))
++        return false;
+     if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router, on each card's stream
+     if (split_ && cs_[(size_t) head_].lossy) cs_[(size_t) head_].lossy->publish_held(cs_[(size_t) head_].stream);
+     const bool graphs =
 diff --git a/src/program/cli/flag_help.inc b/src/program/cli/flag_help.inc
 index 561032f68..9c6e4780d 100644
 --- a/src/program/cli/flag_help.inc

@@ -68,6 +68,13 @@ int main() {
         CHECK(copy_kv_reserve(fixed, fixed, one) == fixed);
         CHECK(copy_kv_reserve(0, fixed, one) == 0);
     }
+    // A successful KV allocation can still leave too little for the cold graphs.
+    CHECK(needs_graph_room(0, 0));
+    CHECK(needs_graph_room(100ull << 20, 0));
+    CHECK(!needs_graph_room(708ull << 20, 0));
+    CHECK(needs_graph_room(1, 2));
+    CHECK(needs_graph_room(kGraphRoom + 7, 8));
+    CHECK(!needs_graph_room(kGraphRoom + 8, 8));
     CHECK(cache_bytes(0, {}, F8) == 0);
     CHECK(cell_format(F8) == 1 && cell_format(F16) == 0);
     CacheFormat f = F16;
