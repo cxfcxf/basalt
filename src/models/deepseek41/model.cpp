@@ -190,6 +190,16 @@ uint64_t DsModel::context_bytes(int card) const {
     return ctxp::context_bytes(context(), ratios, cache_format_);
 }
 
+// Only temporary copies can lend their backing to ensure_positions(). The dry run
+// and the loader share this reserve. Homes and the full KV pool stay unchanged.
+uint64_t DsModel::copy_kv_reserve(int card, uint64_t caches) const {
+    if (!tiers_.elastic_expert_cache || card != 0 || gpus_.mode != program::GpuMode::Peer) return caches;
+    uint64_t one_each = 0;
+    for (const ExpertLayer& e : pack_.experts) one_each += e.total_bytes(pack_.geo.n_expert) / pack_.geo.n_expert;
+    const uint64_t fixed = ctxp::workspace_bytes(context()) + ctxp::cache_bytes(0, cache_ratios(pack_.geo), cache_format_);
+    return ctxp::copy_kv_reserve(caches, fixed, one_each);
+}
+
 int64_t DsModel::keep_positions(int64_t backed) const {
     return prefillp::keep_positions(backed, cache_ratios(pack_.geo), cache_format_);
 }

@@ -103,6 +103,12 @@ inline uint64_t context_bytes(int64_t positions, const std::vector<int>& ratios,
     return cache_bytes(positions, ratios, f) + workspace_bytes(positions);
 }
 
+/// Let temporary expert copies use at most one slot per layer of future KV growth.
+/// The indexer's workspace and the initial cache rows must always fit separately.
+inline uint64_t copy_kv_reserve(uint64_t full, uint64_t fixed, uint64_t one_each) {
+    return full - std::min(one_each, full > fixed ? full - fixed : 0);
+}
+
 struct Plan {
     int64_t context = 0;   ///< the context the engine runs with; 0 when refused
     std::string error;     ///< set when refused
