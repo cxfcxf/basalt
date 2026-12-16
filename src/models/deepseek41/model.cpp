@@ -190,6 +190,16 @@ uint64_t DsModel::context_bytes(int card) const {
     return ctxp::context_bytes(context(), ratios, cache_format_);
 }
 
+// Only temporary copies can lend their backing to ensure_positions(). The dry run
+// and the loader share this reserve. Homes and the full KV pool stay unchanged.
+uint64_t DsModel::copy_kv_reserve(int card, uint64_t caches) const {
+    if (!tiers_.elastic_expert_cache || card != 0 || gpus_.mode != program::GpuMode::Peer) return caches;
+    uint64_t one_each = 0;
+    for (const ExpertLayer& e : pack_.experts) one_each += e.total_bytes(pack_.geo.n_expert) / pack_.geo.n_expert;
+    const uint64_t fixed = ctxp::workspace_bytes(context()) + ctxp::cache_bytes(0, cache_ratios(pack_.geo), cache_format_);
+    return ctxp::copy_kv_reserve(caches, fixed, one_each);
+}
+
 int64_t DsModel::keep_positions(int64_t backed) const {
     return prefillp::keep_positions(backed, cache_ratios(pack_.geo), cache_format_);
 }
@@ -786,9 +796,14 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     for (int c = 0; r.ok() && c < cards(); ++c) {
         uint64_t free_b = 0;
         if (!card_free(c, free_b)) break;
-        const uint64_t keep = ((uint64_t) tiers_.vram_reserve_mib << 20) +
-                              prefillp::chunk_bytes(prompt_dims(), prefillp::kGridChunk, prefillp::kGridChunk) + prefillp::kMargin;
-        kv_pool_[(size_t) c].pool.set_budget(free_b > keep ? free_b - keep : 0);
+        const uint64_t pool_need = req.elastic_expert_cache ? kv_floor_shape(c).plan.conv(context()) +
+                                   (uint64_t) (this->sessions() - 1) * slot_buffer_bytes(c) : 0;
+        const uint64_t budget = prefillp::pool_budget(prompt_dims(), free_b, (uint64_t) tiers_.vram_reserve_mib << 20, pool_need);
+        if (budget < pool_need) {
+            r = {model::Status::Error, "deepseek41: the KV pool cannot fit one full context beside the smallest prompt chunk"};
+            break;
+        }
+        kv_pool_[(size_t) c].pool.set_budget(budget);
     }
     // --kv-pool full|N: each card's floor is held now, before the expert tier takes what the card has left
     // (a floor that does not fit is refused once the slots are made, with the count of tokens every card fits)
