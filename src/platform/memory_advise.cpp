@@ -2,6 +2,13 @@
 // This file: advice to the kernel (read-ahead, huge pages and their budget, dropping a mapped view), aligned
 // allocations, the page size.
 #include "memory_internal.hpp"
+#include "basalt/platform/numa.hpp"
+
+#if defined(__linux__)
+#include <linux/mempolicy.h>
+#include <sys/syscall.h>
+#include <cstdio>
+#endif
 
 namespace basalt::platform {
 
@@ -401,6 +408,58 @@ Collapse collapse_hugepages(void* p, uint64_t bytes) {
     }
     return Collapse::Unavailable;
 #endif
+}
+
+int interleave_ram(void* p, uint64_t bytes) {
+#if defined(__linux__) && defined(SYS_get_mempolicy) && defined(SYS_mbind)
+    constexpr uint64_t unit = 2ull << 20;
+    if (!p || bytes < unit || bytes % unit || (uintptr_t) p % unit) return 0;
+    // Do not change the process default, existing allocations, or operator-selected policies.
+    constexpr unsigned long bits = sizeof(unsigned long) * 8;
+    unsigned long all = 0;
+    int mode = 0;
+    if (syscall(SYS_get_mempolicy, &mode, nullptr, 0ul, nullptr, 0ul) != 0 || mode != MPOL_DEFAULT ||
+        syscall(SYS_get_mempolicy, nullptr, &all, bits, nullptr, MPOL_F_MEMS_ALLOWED) != 0 ||
+        !all || !(all & (all - 1))) return 0;
+
+    uint64_t capacity[64] = {};
+    for (unsigned long i = 0; i < bits; ++i) {
+        if (!(all & (1ul << i))) continue;
+        char file[96];
+        std::snprintf(file, sizeof file, "/sys/devices/system/node/node%lu/meminfo", i);
+        FILE* f = std::fopen(file, "r");
+        if (!f) return 0;
+        unsigned long long kib = 0;
+        const int got = std::fscanf(f, "Node %*u MemTotal: %llu kB", &kib);
+        std::fclose(f);
+        if (got != 1) return 0;
+        capacity[i] = kib;
+    }
+    const auto plan = numa_stripes(all, capacity);
+    const int count = plan.nodes();
+    if (!count) return 0;
+    const int extra = std::popcount(plan.extra);
+    const auto stripe = [&](uint64_t offset, uint64_t len, unsigned long mask) {
+        return syscall(SYS_mbind, static_cast<uint8_t*>(p) + offset, len, MPOL_INTERLEAVE, &mask, bits, 0ul) == 0;
+    };
+    // The uniform case uses just one policy range per allocation.
+    if (!plan.extra) return stripe(0, bytes, all) ? count : 0;
+    uint64_t off = 0;
+    while (off < bytes) {
+        const uint64_t a = std::min(bytes - off, unit * (uint64_t) count);
+        if (!stripe(off, a, all)) break;
+        off += a;
+        const uint64_t b = std::min(bytes - off, unit * (uint64_t) extra);
+        if (b && !stripe(off, b, plan.extra)) break;
+        off += b;
+    }
+    if (off == bytes) return count;
+    if (off) (void) syscall(SYS_mbind, p, off, MPOL_DEFAULT, nullptr, 0ul, 0ul);
+#else
+    (void) p;
+    (void) bytes;
+#endif
+    return 0;
 }
 
 void advise_hugepages(void* p, uint64_t bytes) {

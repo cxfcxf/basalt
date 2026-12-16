@@ -71,6 +71,7 @@ struct ExpertTierSpec {
     model::GpuCards gpus;
     int diag_tier_ram = -1, diag_tier_vram = -1;   ///< fixed experts per layer (-1: sized from free memory)
     bool diag_tier_frozen = false;
+    bool elastic_decode = false;       ///< spread pinned expert weights across available memory nodes
     int vram_reserve_mib = 0, peer_reserve_mib = 600;
     /// The bytes of a KV floor (--kv-pool full|N) held on the main card before the tier is sized, and of one conversation of
     /// the whole context there. Without a floor a conversation's caches map into the room the base placement leaves for them

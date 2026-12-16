@@ -3,6 +3,7 @@
 #include "memory_test_fixture.hpp"
 
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/numa.hpp"
 #include "basalt/platform/working_set.hpp"
 
 #include "basalt/platform/file.hpp"
@@ -38,6 +39,21 @@ int hugepages_hint_cases() {
     int fail = 0;
     constexpr uint64_t kHuge = 2ull << 20;
     constexpr uint64_t kBytes = 2 * kHuge;
+
+    // Placement is per allocation. Disabled, unsupported and asymmetric topologies
+    // are deterministic here even on a single-node test host.
+    uint64_t sizes[64] = {64, 32, 64, 64};
+    fail |= numa_stripes(0, sizes).nodes() != 0 || numa_stripes(1, sizes).nodes() != 0;
+    const auto uneven = numa_stripes(15, sizes);
+    fail |= uneven.all != 15 || uneven.extra != 13;
+    fail |= numa_stripes(13, sizes).extra != 0 || numa_stripes(13, sizes).nodes() != 3;
+    fail |= numa_stripes(31, sizes).nodes() != 0;
+    sizes[1] = 63;
+    fail |= numa_stripes(15, sizes).extra != 0 || numa_stripes(15, sizes).nodes() != 4;
+    sizes[1] = 44;
+    fail |= numa_stripes(15, sizes).nodes() != 0;
+    fail |= interleave_ram(nullptr, kHuge) != 0;
+    std::printf("NUMA interleave plans: %s\n", fail ? "failed" : "ok");
 
     advise_hugepages(nullptr, kHuge);
     std::printf("hugepages hint %-54s -> returned\n", "null pointer");

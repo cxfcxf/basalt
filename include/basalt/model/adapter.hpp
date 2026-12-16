@@ -115,7 +115,7 @@ struct LoadRequest {
     bool draft = false;               ///< run the drafter the pack carries, if any
     bool elastic_expert_cache = false;   ///< size temporary expert copies against a growing KV pool
     bool elastic_prefill = false;       ///< reuse prompt workspaces for larger chunks
-    bool elastic_decode = false;        ///< schedule peer decode with the elastic expert cache
+    bool elastic_decode = false;        ///< interleave host experts for elastic peer decode
     int drafter_device = -1;          ///< diagnostic: the CUDA device it runs on (-1: the main card)
     std::string profile_dir;          ///< the engine's data/profiles, where a model finds the files its name keys
     int draft_experts = 32;           ///< the drafter's routed experts each stage keeps (0: all)
