@@ -1,8 +1,8 @@
 diff --git a/data/flags.toml b/data/flags.toml
-index 1354e4401..fdfdfaa64 100644
+index 1354e4401..256974799 100644
 --- a/data/flags.toml
 +++ b/data/flags.toml
-@@ -233,6 +233,12 @@ dmtp-weights.help = "the dmtp drafter's projections: nvfp4 (default) or bf16 (an
+@@ -233,6 +233,15 @@ dmtp-weights.help = "the dmtp drafter's projections: nvfp4 (default) or bf16 (an
  draft-vocab.flag = {value = "FILE", type = "string", models = ["inkling2"]}
  draft-vocab.help = "the token list the DFlash 2 drafter scores (default: the model's list shipped in\ndata/draft-vocab; none = the whole vocabulary)"
  draft-vocab.doc = {type = "file or `none`", default = "the shipped `data/draft-vocab/inkling2-dflash2.txt`", text = "Inkling 2 Mini only. The token list the DFlash 2 drafter scores; `none` scores the whole vocabulary."}
@@ -12,89 +12,222 @@ index 1354e4401..fdfdfaa64 100644
 +elastic-prefill.flag = {models = ["deepseek41"]}
 +elastic-prefill.help = "reuse prompt workspaces to fit larger chunks with --elastic-expert-cache"
 +elastic-prefill.doc = {type = "boolean", default = "off", text = "Requires `elastic-expert-cache`. For long DeepSeek peer prompts with MMQ experts, reuse temporary buffers between attention and routed experts. Allow 2,048 or 4,096 tokens per chunk with at least 768 MiB left free or the configured reserve, whichever is larger. Smaller chunks remain available."}
++elastic-decode.flag = {models = ["deepseek41"]}
++elastic-decode.help = "interleave RAM experts across NUMA nodes with --elastic-expert-cache"
++elastic-decode.doc = {type = "boolean", default = "off", text = "Requires `elastic-expert-cache`. On Linux with a single peer and MMQ experts, spread host expert weights across the allowed NUMA nodes at load. Supports equal capacities and a mix of full and half capacities. Retains explicit host memory policies. With `draft-log`, log per-window expert placement and host waits for the CPU and peer in the engine log."}
  draft-experts.flag = {value = "N", type = "int", default = 32, models = ["deepseek41", "ernie55"]}
  draft-experts.help = "a DSpark drafter's experts per stage, by model (docs/configuration): one that keeps\nthe N most routed by the shipped ranking takes 32, 64, 96 or 128 (default {default}; 0 = all);\none that caches hot experts on the main card takes its slots, 0 to 128 (more is 128;\ndefault and any negative N: sized by the card's free VRAM)"
  draft-experts.doc = {type = "DeepSeek: 32, 64, 96, 128, or 0; ERNIE-5.5-Flash: 0 to 128", default = "DeepSeek 32; ERNIE-5.5-Flash sized by the main card's free VRAM", text = "DeepSeek and ERNIE-5.5-Flash. DeepSeek: experts each drafter stage keeps (`0` = all 128). ERNIE-5.5-Flash: hot drafter experts each stage caches on the main card (`0`: none; a larger value is 128; a negative one is the default)."}
 diff --git a/docs/configuration/basalt_config.schema.json b/docs/configuration/basalt_config.schema.json
-index 5c16fbb60..c0d8c6337 100644
+index 5c16fbb60..529fe6c5a 100644
 --- a/docs/configuration/basalt_config.schema.json
 +++ b/docs/configuration/basalt_config.schema.json
-@@ -168,6 +168,8 @@
+@@ -168,6 +168,9 @@
      "drafter": {"enum": ["mtp", "dflash2", "dmtp"], "description": "A pack with both an MTP and a DFlash 2 block drafter (Qwen4-35B-A3B): which one drafts. `dmtp`: the MTP drafts the first token and a DFlash 2 block the rest behind it. `dmtp` and `dflash2` do not run with a layer split."},
      "dmtp-weights": {"enum": ["bf16", "nvfp4"], "description": "the dmtp drafter's projections: nvfp4 (default) or bf16 (an A/B arm)"},
      "draft-vocab": {"type": ["string", "number"], "description": "Inkling 2 Mini only. The token list the DFlash 2 drafter scores; `none` scores the whole vocabulary."},
 +    "elastic-expert-cache": {"type": "boolean", "description": "DeepSeek with GPU mode peer and automatic cache sizing. The main GPU can use up to one slot per layer of future KV space for temporary expert copies. The KV cache can reclaim that space as the conversation grows. Long prompts may use smaller chunks to leave room for a full conversation. All routed experts still run. Use with the drafter on the main GPU."},
 +    "elastic-prefill": {"type": "boolean", "description": "Requires `elastic-expert-cache`. For long DeepSeek peer prompts with MMQ experts, reuse temporary buffers between attention and routed experts. Allow 2,048 or 4,096 tokens per chunk with at least 768 MiB left free or the configured reserve, whichever is larger. Smaller chunks remain available."},
++    "elastic-decode": {"type": "boolean", "description": "Requires `elastic-expert-cache`. On Linux with a single peer and MMQ experts, spread host expert weights across the allowed NUMA nodes at load. Supports equal capacities and a mix of full and half capacities. Retains explicit host memory policies. With `draft-log`, log per-window expert placement and host waits for the CPU and peer in the engine log."},
      "draft-experts": {"type": ["string", "number"], "description": "DeepSeek and ERNIE-5.5-Flash. DeepSeek: experts each drafter stage keeps (`0` = all 128). ERNIE-5.5-Flash: hot drafter experts each stage caches on the main card (`0`: none; a larger value is 128; a negative one is the default)."},
      "relaxed-drafting": {"type": ["boolean", "string", "number"], "description": "Flash-Next only. **Changes output.** Under sampling, keeps a draft the model gives probability P or more. Greedy, `logit_bias`, JSON and tool calls stay exact. [precision](../precision/qwen38-flash-next.md#relaxed-drafting)"},
      "route-tail-skip": {"type": ["boolean", "string", "number"], "description": "Flash-Next, Qwen4-35B-A3B, DeepSeek, Hy4-flash and ERNIE-5.5-Flash. **Changes output.** Skips experts no GPU holds when they rank R or lower in every window entry; alone, R is k-1. Flash-Next and Qwen4-35B-A3B: needs the device MoE tail. [precision](../precision/qwen38-flash-next.md#lossy-routing-flags)"},
 diff --git a/docs/configuration/index.md b/docs/configuration/index.md
-index 547b5652e..5936d2340 100644
+index 547b5652e..255eaacfa 100644
 --- a/docs/configuration/index.md
 +++ b/docs/configuration/index.md
-@@ -191,6 +191,8 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
+@@ -191,6 +191,9 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
  | `spec` | engine | integer | 8 (MTP), 6 (DeepSeek DSpark / Hy4 DFly2), 16 (Qwen3.8-27B), 8 (Inkling 2 Mini / ERNIE-5.5 DSpark), else 0 | Verify windows of at most N tokens (Qwen3.8-27B: up to 16). `0` or `1` turns it off. |
  | `drafter` | engine | `dmtp`, `dflash2`, `mtp` | `dmtp` on one card or beside a peer when the pack has its section, else `dflash2` there; `mtp` with a layer split | A pack with both an MTP and a DFlash 2 block drafter (Qwen4-35B-A3B): which one drafts. `dmtp`: the MTP drafts the first token and a DFlash 2 block the rest behind it. `dmtp` and `dflash2` do not run with a layer split. |
  | `draft-vocab` | engine | file or `none` | the shipped `data/draft-vocab/inkling2-dflash2.txt` | Inkling 2 Mini only. The token list the DFlash 2 drafter scores; `none` scores the whole vocabulary. |
 +| `elastic-expert-cache` | engine | boolean | off | DeepSeek with GPU mode peer and automatic cache sizing. The main GPU can use up to one slot per layer of future KV space for temporary expert copies. The KV cache can reclaim that space as the conversation grows. Long prompts may use smaller chunks to leave room for a full conversation. All routed experts still run. Use with the drafter on the main GPU. |
 +| `elastic-prefill` | engine | boolean | off | Requires `elastic-expert-cache`. For long DeepSeek peer prompts with MMQ experts, reuse temporary buffers between attention and routed experts. Allow 2,048 or 4,096 tokens per chunk with at least 768 MiB left free or the configured reserve, whichever is larger. Smaller chunks remain available. |
++| `elastic-decode` | engine | boolean | off | Requires `elastic-expert-cache`. On Linux with a single peer and MMQ experts, spread host expert weights across the allowed NUMA nodes at load. Supports equal capacities and a mix of full and half capacities. Retains explicit host memory policies. With `draft-log`, log per-window expert placement and host waits for the CPU and peer in the engine log. |
  | `draft-experts` | engine | DeepSeek: 32, 64, 96, 128, or 0; ERNIE-5.5-Flash: 0 to 128 | DeepSeek 32; ERNIE-5.5-Flash sized by the main card's free VRAM | DeepSeek and ERNIE-5.5-Flash. DeepSeek: experts each drafter stage keeps (`0` = all 128). ERNIE-5.5-Flash: hot drafter experts each stage caches on the main card (`0`: none; a larger value is 128; a negative one is the default). |
  | `suffix-draft` | engine | tokens | 3 (`0` = the drafter only) | Every model but GLM. Prompt lookup: fill a window from an earlier repeat of at least N tokens. Its index takes host RAM by `max-context`: 64 MiB per slot at 262,144 tokens. |
  | `mtp-max-t` | engine | integer | 0 (= `spec`) | Flash-Next only. Caps the MTP's own windows. |
+diff --git a/include/basalt/core/expert_tier.hpp b/include/basalt/core/expert_tier.hpp
+index 184ac6a9b..7267994ac 100644
+--- a/include/basalt/core/expert_tier.hpp
++++ b/include/basalt/core/expert_tier.hpp
+@@ -70,6 +70,7 @@ struct ExpertTierSpec {
+     model::GpuCards gpus;
+     int diag_tier_ram = -1, diag_tier_vram = -1;   ///< fixed experts per layer (-1: sized from free memory)
+     bool diag_tier_frozen = false;
++    bool elastic_decode = false;       ///< spread pinned expert weights across available memory nodes
+     int vram_reserve_mib = 0, peer_reserve_mib = 600;
+     /// The bytes of a KV floor (--kv-pool full|N) held on the main card before the tier is sized, and of one conversation of
+     /// the whole context there. Without a floor a conversation's caches map into the room the base placement leaves for them
+@@ -393,6 +394,8 @@ public:
+     const float* zero_row() const { return zero_row_; }
+ 
+     void report(const char* tag) const;
++    /// Query only after issuing a main-card fetch in this layer. No stream wait.
++    bool main_fetch_busy() const;
+     /// The routed experts so far: hits of the main card's slots, those plus the CPU's, a bus copy's or the second card's.
+     int64_t hits() const { return hits_; }
+     int64_t lookups() const { return hits_ + cpu_; }
 diff --git a/include/basalt/model/adapter.hpp b/include/basalt/model/adapter.hpp
-index b8da40ae1..20d502544 100644
+index b8da40ae1..dbaa0beda 100644
 --- a/include/basalt/model/adapter.hpp
 +++ b/include/basalt/model/adapter.hpp
-@@ -112,6 +112,8 @@ struct LoadRequest {
+@@ -112,6 +112,9 @@ struct LoadRequest {
      bool vram_reserve_given = false;  ///< --vram-reserve-mib passed on the command line (honour even below a model's default floor)
      int spec = 0;                     ///< rows a decode window may hold (0 or 1: one)
      bool draft = false;               ///< run the drafter the pack carries, if any
 +    bool elastic_expert_cache = false;   ///< size temporary expert copies against a growing KV pool
 +    bool elastic_prefill = false;       ///< reuse prompt workspaces for larger chunks
++    bool elastic_decode = false;        ///< interleave host experts for elastic peer decode
      int drafter_device = -1;          ///< diagnostic: the CUDA device it runs on (-1: the main card)
      std::string profile_dir;          ///< the engine's data/profiles, where a model finds the files its name keys
      int draft_experts = 32;           ///< the drafter's routed experts each stage keeps (0: all)
 diff --git a/include/basalt/model/flag_table.inc b/include/basalt/model/flag_table.inc
-index d473096d3..4a98b09f8 100644
+index d473096d3..878ffd9e6 100644
 --- a/include/basalt/model/flag_table.inc
 +++ b/include/basalt/model/flag_table.inc
 @@ -1,5 +1,5 @@
  // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
 -// table sha256 2fa0636827cfad22b054f681188853ff34db4325f49360eff348bec3b1bd6274
-+// table sha256 68a0136c84f2c7dbdee44de0a5e3a15f57cd3b84716916b3ca0e0e53c9f51121
++// table sha256 e96290d6530c4a9228734fc8d86ab88a8c1a816521f854b49cc9f11ee6ff409e
  // models sha256 27409313a9addd8fc6878fe9d43672ffdec8bb84d9696dfe6da0c7adc59bfab1
  //
  // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
-@@ -57,6 +57,8 @@ BASALT_FLAG(dump_final_r, "--dump-final-r", String, false, false, 0x1, 0x0, 0, "
+@@ -57,6 +57,9 @@ BASALT_FLAG(dump_final_r, "--dump-final-r", String, false, false, 0x1, 0x0, 0, "
  BASALT_FLAG(dump_mixed, "--dump-mixed", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
  BASALT_FLAG(dump_residual, "--dump-residual", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
  BASALT_FLAG(dump_routing, "--dump-routing", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
++BASALT_FLAG(elastic_decode, "--elastic-decode", Switch, false, false, 0x2, 0x0, 0, "", "", "basalt")
 +BASALT_FLAG(elastic_expert_cache, "--elastic-expert-cache", Switch, false, false, 0x2, 0x0, 0, "", "", "basalt")
 +BASALT_FLAG(elastic_prefill, "--elastic-prefill", Switch, false, false, 0x2, 0x0, 0, "", "", "basalt")
  BASALT_FLAG(eos_ids, "--eos-ids", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
  BASALT_FLAG(exp, "--exp", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
  BASALT_FLAG(expert_cache, "--expert-cache", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
+diff --git a/include/basalt/platform/memory.hpp b/include/basalt/platform/memory.hpp
+index 35f447cd9..d21bab633 100644
+--- a/include/basalt/platform/memory.hpp
++++ b/include/basalt/platform/memory.hpp
+@@ -43,6 +43,9 @@ void free_aligned(void* p);
+ /// both `enabled` and `defrag` are `always`, any unbudgeted tail receives MADV_NOHUGEPAGE so default faults do not
+ /// stall either.
+ void advise_hugepages(void* p, uint64_t bytes);
++/// Interleave an untouched, huge-page-aligned allocation over the process's allowed
++/// memory nodes. Keep explicit placement policies. Return 0 if not applied.
++int interleave_ram(void* p, uint64_t bytes);
+ /// The opposite hint: base pages for [p, p + bytes) whatever the system default (MADV_NOHUGEPAGE on Linux; no-op on
+ /// Windows).
+ void advise_no_hugepages(void* p, uint64_t bytes);
+diff --git a/include/basalt/platform/numa.hpp b/include/basalt/platform/numa.hpp
+new file mode 100644
+index 000000000..226550ac8
+--- /dev/null
++++ b/include/basalt/platform/numa.hpp
+@@ -0,0 +1,34 @@
++// include/basalt/platform/numa.hpp - memory masks for interleaving host allocations.
++#pragma once
++
++#include <algorithm>
++#include <bit>
++#include <cstdint>
++
++namespace basalt::platform {
++
++// One 2 MiB unit per allowed node, then one more per full node if some have half as
++// much RAM. Accept small differences from firmware reservations. On other layouts
++// leave placement to the OS. Bit positions are node ids, which may have holes.
++struct NumaStripes {
++    uint64_t all = 0, extra = 0;
++    int nodes() const { return std::popcount(all); }
++};
++
++inline NumaStripes numa_stripes(uint64_t allowed, const uint64_t (&capacity)[64]) {
++    if (std::popcount(allowed) < 2) return {};
++    uint64_t least = UINT64_MAX;
++    for (uint64_t bits = allowed; bits; bits &= bits - 1)
++        least = std::min(least, capacity[std::countr_zero(bits)]);
++    if (!least || least > UINT64_MAX / 3) return {};
++    uint64_t extra = 0;
++    for (uint64_t bits = allowed; bits; bits &= bits - 1) {
++        const uint64_t size = capacity[std::countr_zero(bits)];
++        if (size <= least + least / 8) continue;
++        if (size < 2 * least - least / 4 || size > 2 * least + least / 4) return {};
++        extra |= bits & (~bits + 1);
++    }
++    return {allowed, extra};
++}
++
++}  // namespace basalt::platform
 diff --git a/include/basalt/program/options.hpp b/include/basalt/program/options.hpp
-index a5796ad74..b39e9e50e 100644
+index a5796ad74..9e5d70d59 100644
 --- a/include/basalt/program/options.hpp
 +++ b/include/basalt/program/options.hpp
-@@ -138,6 +138,8 @@ struct CommonOptions {
+@@ -138,6 +138,9 @@ struct CommonOptions {
      bool reproducible = false;
      std::string spec_oracle;
      int draft_experts = model::flag_default::draft_experts;   ///< --draft-experts N: the drafter's routed experts each stage keeps (0: all)
 +    bool elastic_expert_cache = false;   ///< let KV growth borrow VRAM from expert copies
 +    bool elastic_prefill = false;       ///< reuse prompt workspaces for larger chunks
++    bool elastic_decode = false;        ///< interleave host experts for elastic peer decode
      int drafter_device = model::flag_default::diag_drafter_gpu;   ///< --diag-drafter-gpu N: the CUDA device it runs on (-1: the main card)
      bool diag_teacher = false;         ///< --diag-teacher: --spec-oracle's tokens go on whatever the picks
      bool diag_tier_frozen = false;     ///< --diag-tier-frozen: the VRAM tier keeps what it holds
+diff --git a/src/core/expert_tier_lookup.cpp b/src/core/expert_tier_lookup.cpp
+index d5d4751a9..c58133f04 100644
+--- a/src/core/expert_tier_lookup.cpp
++++ b/src/core/expert_tier_lookup.cpp
+@@ -775,6 +775,8 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
+     return started;
+ }
+ 
++bool ExpertTier::main_fetch_busy() const { return fetch_ev_ && cudaEventQuery(fetch_ev_) == cudaErrorNotReady; }
++
+ void ExpertTier::await_fetch(cudaStream_t main) { cudaStreamWaitEvent(main, fetch_ev_, 0); }
+ 
+ void ExpertTier::release_fetch(cudaStream_t main) {
+diff --git a/src/core/expert_tier_ram.cpp b/src/core/expert_tier_ram.cpp
+index 97d5f53f3..5b777563c 100644
+--- a/src/core/expert_tier_ram.cpp
++++ b/src/core/expert_tier_ram.cpp
+@@ -6,6 +6,7 @@
+ #include "basalt/core/loader.hpp"
+ #include "basalt/log.hpp"
+ #include "basalt/platform/file.hpp"
++#include "basalt/platform/memory.hpp"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -132,6 +133,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
+     ram_queued_ = true;
+     // the layout: one span per layer, each with its swap spare (or exact compact bytes when ram_compact_[l])
+     ram_allocations_.resize((size_t) n_layers_);
++    int stripe_nodes = 0;
+     uint64_t ram_total = 0;
+     for (int l = 0; l < n_layers_; ++l) {
+         if (cover_ <= 0) continue;
+@@ -150,6 +152,12 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
+             return false;
+         }
+         ram_[(size_t) l] = ram_allocations_[(size_t) l].data();
++        if (s_.elastic_decode && !ram_allocations_[(size_t) l].allocation_pinned()) {
++            const int nodes = platform::interleave_ram(ram_[(size_t) l], ram_allocations_[(size_t) l].capacity());
++            if (l == 0 || nodes != stripe_nodes)
++                basalt::log::info(s_.area.c_str(), "elastic decode: RAM from layer %d, interleave nodes %d", l, nodes);
++            stripe_nodes = nodes;
++        }
+     }
+     // every expert's blob: into its RAM place, and onto the card that is its home, in the start's pass (the file's
+     // share is not read)
 diff --git a/src/models/deepseek41/adapter.cpp b/src/models/deepseek41/adapter.cpp
-index 064b62cfa..8f6a7f75c 100644
+index 064b62cfa..076f17f77 100644
 --- a/src/models/deepseek41/adapter.cpp
 +++ b/src/models/deepseek41/adapter.cpp
-@@ -84,6 +84,14 @@ public:
+@@ -84,6 +84,18 @@ public:
  
  
      bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
++        if (row.id == model::Flag::elastic_decode) {
++            o.elastic_decode = true;
++            return true;
++        }
 +        if (row.id == model::Flag::elastic_prefill) {
 +            o.elastic_prefill = true;
 +            return true;
@@ -106,10 +239,14 @@ index 064b62cfa..8f6a7f75c 100644
          if (row.id != model::Flag::draft_experts) return false;
          o.draft_experts = (int) value.number;
          return true;
-@@ -120,6 +128,16 @@ public:
+@@ -120,6 +132,20 @@ public:
              basalt::log::warn("basalt deepseek41", "--spec %d off: the pack has no dspark/gguf section", o.spec);
              o.spec = 0;
          }
++        if (o.elastic_decode && !o.elastic_expert_cache) {
++            basalt::log::error("basalt deepseek41", "--elastic-decode requires --elastic-expert-cache");
++            return 2;
++        }
 +        if (o.elastic_prefill && !o.elastic_expert_cache) {
 +            basalt::log::error("basalt deepseek41", "--elastic-prefill requires --elastic-expert-cache");
 +            return 2;
@@ -287,7 +424,7 @@ index 27bc33f50..f9af75ef4 100644
      for (const core::ExpertTierSpec::Layer& l : spec.layers) t.blob.push_back(l.blob_bytes);
      t.n_expert = g.n_expert;
 diff --git a/src/models/deepseek41/model.cpp b/src/models/deepseek41/model.cpp
-index 20485ae84..224854e4b 100644
+index 20485ae84..8affc9607 100644
 --- a/src/models/deepseek41/model.cpp
 +++ b/src/models/deepseek41/model.cpp
 @@ -190,6 +190,16 @@ uint64_t DsModel::context_bytes(int card) const {
@@ -307,7 +444,16 @@ index 20485ae84..224854e4b 100644
  int64_t DsModel::keep_positions(int64_t backed) const {
      return prefillp::keep_positions(backed, cache_ratios(pack_.geo), cache_format_);
  }
-@@ -365,6 +375,8 @@ prefillp::Dims DsModel::prompt_dims() const {
+@@ -305,6 +315,8 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
+         max_stq_blob = std::max(max_stq_blob, tl.blob_bytes);
+         for (uint64_t b : tl.expert_bytes) max_stq_blob = std::max(max_stq_blob, b);
+     }
++    s.elastic_decode = tiers_.elastic_expert_cache && tiers_.elastic_decode && !has_stq_layer &&
++                       s.gpus.mode == program::GpuMode::Peer && s.gpus.cards.size() == 2;
+     if (has_stq_layer && s.share_max_tokens > 0) {
+         StqPeerPrefill::Dims sp;
+         sp.n_embd = g.n_embd;
+@@ -365,6 +377,8 @@ prefillp::Dims DsModel::prompt_dims() const {
          // double-buffered FP16 gate/up [2*n_ff, n_embd] + down [n_embd, n_ff] + 32 MiB cuBLAS room
          d.stq_dq_bytes = 2ull * (3ull * (uint64_t) g.n_embd * (uint64_t) g.n_ff_exp * 2ull) + (32ull << 20);
      }
@@ -316,7 +462,7 @@ index 20485ae84..224854e4b 100644
      d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_);
      d.attn_token_bytes = attn_batch_token_bytes();
      return d;
-@@ -786,9 +798,14 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
+@@ -786,9 +800,14 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
      for (int c = 0; r.ok() && c < cards(); ++c) {
          uint64_t free_b = 0;
          if (!card_free(c, free_b)) break;
@@ -395,10 +541,24 @@ index 093f56ef4..8e86c5ff0 100644
      shared = {std::move(t), h_x_, h_rows_};
      return true;
 diff --git a/src/models/deepseek41/ops_kernels_internal.hpp b/src/models/deepseek41/ops_kernels_internal.hpp
-index a433a1b87..7bedafcb9 100644
+index a433a1b87..fe8bd141b 100644
 --- a/src/models/deepseek41/ops_kernels_internal.hpp
 +++ b/src/models/deepseek41/ops_kernels_internal.hpp
-@@ -221,7 +221,7 @@ public:
+@@ -24,11 +24,13 @@
+ #include "basalt/core/expert_tier.hpp"
+ #include "basalt/core/on_device.hpp"
+ #include "basalt/core/window_sync.hpp"
++#include "basalt/core/diag.hpp"
+ 
+ #include <cuda_runtime.h>
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <chrono>
+ #include <cstdint>
+ #include <cstring>
+ #include <map>
+@@ -221,7 +223,7 @@ public:
      }
      bool attention_batch(int il, int64_t pos0, int n_tokens, const int32_t*, const float* x, float* out, int,
                           void* stream, std::string& err) override;
@@ -407,6 +567,133 @@ index a433a1b87..7bedafcb9 100644
      void close_batch() override;
      bool batch_open(std::string& err) const;
  
+@@ -329,6 +331,17 @@ private:
+     uint32_t *h_join_ = nullptr, *d_join_ = nullptr;   // the word a layer's weighted sum waits for (mapped)
+     int64_t staged_pos_ = -1;
+     std::shared_ptr<core::ExpertTier> tier_;
++    struct DecodeTrace {
++        using Clock = std::chrono::steady_clock;
++        using Time = Clock::time_point;
++        void joined(int il, core::ExpertTier& tier, core::PeerExperts* peer, const core::ExpertTier::Lookup& lk,
++                    int n_fetched, Time t0, Time t1, Time t2);
++        void done(bool last, int width, core::ExpertTier& tier, int n_fetched, Time t4);
++        double ids = 0, launch = 0, cpu = 0, peer_ms = 0;
++        int main_hits = 0, peer_hits = 0, host = 0, main_fetch = 0, peer_fetch = 0;
++        int main_late = 0, peer_late = 0, main_tail = 0;
++    } decode_trace_;
++    const bool trace_decode_ = m_.tiers().elastic_decode && !core::diagnostics().draft_log.empty();
+     static constexpr int kMaxK = 8;                 // routed experts of a token
+     float *sh_g_ = nullptr, *sh_u_ = nullptr, *sh_h_ = nullptr;
+     void *sh_q1_ = nullptr, *sh_q2_ = nullptr;
+diff --git a/src/models/deepseek41/ops_kernels_routed.cpp b/src/models/deepseek41/ops_kernels_routed.cpp
+index 42a784ff1..226db399a 100644
+--- a/src/models/deepseek41/ops_kernels_routed.cpp
++++ b/src/models/deepseek41/ops_kernels_routed.cpp
+@@ -1,8 +1,39 @@
+ // src/models/deepseek41/ops_kernels_routed.cpp - KernelOps routed and shared experts: window lookup, id waits and the shared-expert graphs.
+ #include "models/deepseek41/ops_kernels_internal.hpp"
+ 
++#include "basalt/log.hpp"
++
++#include <chrono>
++
+ namespace basalt::models::deepseek41 {
+ 
++// Host critical path only. The main and peer copy probes never block the worker.
++void KernelOps::DecodeTrace::joined(int il, core::ExpertTier& tier, core::PeerExperts* peer,
++                                    const core::ExpertTier::Lookup& lk, int n_fetched, Time t0, Time t1, Time t2) {
++    const auto t3 = Clock::now();
++    if (il == 0) *this = {};
++    ids += std::chrono::duration<double, std::milli>(t1 - t0).count();
++    launch += std::chrono::duration<double, std::milli>(t2 - t1).count();
++    cpu += std::chrono::duration<double, std::milli>(t3 - t2).count();
++    main_late += n_fetched && tier.main_fetch_busy();
++    peer_late += peer && peer->fetch_busy();
++    for (int i = 0; i < lk.k; ++i) {
++        if (lk.dev[i]) ++(lk.fetched[i] ? main_fetch : main_hits);
++        else if (lk.peer[i]) ++(lk.fetched[i] ? peer_fetch : peer_hits);
++        else if (!lk.dropped[i]) ++host;
++    }
++}
++
++void KernelOps::DecodeTrace::done(bool last, int width, core::ExpertTier& tier, int n_fetched, Time t4) {
++    peer_ms += std::chrono::duration<double, std::milli>(Clock::now() - t4).count();
++    main_tail += n_fetched && tier.main_fetch_busy();
++    if (last)
++        basalt::log::info("basalt deepseek41", "elastic decode: T=%d main=%d peer=%d cpu=%d fetch=%d/%d "
++                          "late=%d/%d tail=%d ids_ms=%.3f submit_ms=%.3f cpu_ms=%.3f peer_ms=%.3f",
++                          width, main_hits, peer_hits, host, main_fetch, peer_fetch,
++                          main_late, peer_late, main_tail, ids, launch, cpu, peer_ms);
++}
++
+ // The routed experts of a window. The tier is asked once per distinct expert of the window; each card runs what it holds
+ // over every row that routed to it, the CPU does the same for the rest.
+ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, float* shared_out, void* stream,
+@@ -35,7 +66,10 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out,
+         if (!peer->arm(limited, h_x_, T, K, core::policy::peer_groups(T), err)) return false;
+         armed.peer = peer;
+     }
++    using Clock = std::chrono::steady_clock;
++    const auto t0 = trace_decode_ ? Clock::now() : Clock::time_point{};
+     await_ids(st, T * K);
++    const auto t1 = trace_decode_ ? Clock::now() : Clock::time_point{};
+     // the window's distinct experts, each with its entries in row order (start: the entries' ranges, CSR)
+     int32_t uniq[core::ExpertTier::kMaxK];
+     int nu = 0;
+@@ -273,6 +307,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out,
+     }
+     weighted_sum_window(rp, w, T, K, n, out, stream, shared_out);
+     // the CPU's share ran while the GPU works; its rows land in their rows
++    const auto t2 = trace_decode_ ? Clock::now() : Clock::time_point{};
+     if (cpu) join.now();
+     if (reading) {
+         if (!tier_->await_reads(err)) return false;
+@@ -280,9 +315,12 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out,
+         join.tier = tier_.get();
+         join.now();
+     }
++    if (trace_decode_) decode_trace_.joined(il, *tier_, peer, lk, n_fetched, t0, t1, t2);
+     if (cpu || reading) tier_->promote(tl, lk);
++    const auto t4 = trace_decode_ ? Clock::now() : Clock::time_point{};
+     if (peer && !peer->finish(nullptr, err)) return false;
+     jw.raise();
++    if (trace_decode_) decode_trace_.done(il + 1 == g_.n_layers, T, *tier_, n_fetched, t4);
+     tier_->mark_gap(st);   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
+     tier_->pump(-1, 2 + T);
+     for (int r = 0; r < T * K; ++r) h_ids_[r] = kIdPending;
+@@ -347,8 +385,11 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
+         if (!peer->arm(limited, h_x_, 1, K, core::policy::peer_groups(1), err)) return false;
+         armed.peer = peer;
+     }
++    using Clock = std::chrono::steady_clock;
++    const auto t0 = trace_decode_ ? Clock::now() : Clock::time_point{};
+     if (shared_out) await_ids(st, K);
+     else core::window_sync::host_sync(st);
++    const auto t1 = trace_decode_ ? Clock::now() : Clock::time_point{};
+     core::ExpertTier::Lookup lk;
+     if (!tier_->lookup(tl, h_ids_, K, lk, err)) return false;
+     const int n_fetched = tier_->fetch(tl, lk);
+@@ -559,6 +600,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
+     }
+     weighted_sum_row_ptrs(rp, w, K, g_.n_embd, out, stream, shared_out);
+     // the CPU's share ran while the GPU works; its rows land in the router index's row
++    const auto t2 = trace_decode_ ? Clock::now() : Clock::time_point{};
+     if (cpu) join.now();
+     if (reading) {
+         if (!tier_->await_reads(err)) return false;
+@@ -566,9 +608,12 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
+         join.tier = tier_.get();
+         join.now();
+     }
++    if (trace_decode_) decode_trace_.joined(il, *tier_, peer, lk, n_fetched, t0, t1, t2);
+     if (cpu || reading) tier_->promote(tl, lk);
++    const auto t4 = trace_decode_ ? Clock::now() : Clock::time_point{};
+     if (peer && !peer->finish(nullptr, err)) return false;
+     jw.raise();
++    if (trace_decode_) decode_trace_.done(il + 1 == g_.n_layers, 1, *tier_, n_fetched, t4);
+     tier_->mark_gap(st);
+     tier_->pump(-1, 3);
+     for (int k = 0; k < K; ++k) h_ids_[k] = kIdPending;
 diff --git a/src/models/deepseek41/prefill.cpp b/src/models/deepseek41/prefill.cpp
 index a8a482fc2..88ae44ae7 100644
 --- a/src/models/deepseek41/prefill.cpp
@@ -807,29 +1094,142 @@ index 7e19af72d..8c32d1fa9 100644
      if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router, on each card's stream
      if (split_ && cs_[(size_t) head_].lossy) cs_[(size_t) head_].lossy->publish_held(cs_[(size_t) head_].stream);
      const bool graphs =
+diff --git a/src/platform/memory_advise.cpp b/src/platform/memory_advise.cpp
+index 90bc957a3..455f4593e 100644
+--- a/src/platform/memory_advise.cpp
++++ b/src/platform/memory_advise.cpp
+@@ -2,6 +2,13 @@
+ // This file: advice to the kernel (read-ahead, huge pages and their budget, dropping a mapped view), aligned
+ // allocations, the page size.
+ #include "memory_internal.hpp"
++#include "basalt/platform/numa.hpp"
++
++#if defined(__linux__)
++#include <linux/mempolicy.h>
++#include <sys/syscall.h>
++#include <cstdio>
++#endif
+ 
+ namespace basalt::platform {
+ 
+@@ -403,6 +410,58 @@ Collapse collapse_hugepages(void* p, uint64_t bytes) {
+ #endif
+ }
+ 
++int interleave_ram(void* p, uint64_t bytes) {
++#if defined(__linux__) && defined(SYS_get_mempolicy) && defined(SYS_mbind)
++    constexpr uint64_t unit = 2ull << 20;
++    if (!p || bytes < unit || bytes % unit || (uintptr_t) p % unit) return 0;
++    // Do not change the process default, existing allocations, or operator-selected policies.
++    constexpr unsigned long bits = sizeof(unsigned long) * 8;
++    unsigned long all = 0;
++    int mode = 0;
++    if (syscall(SYS_get_mempolicy, &mode, nullptr, 0ul, nullptr, 0ul) != 0 || mode != MPOL_DEFAULT ||
++        syscall(SYS_get_mempolicy, nullptr, &all, bits, nullptr, MPOL_F_MEMS_ALLOWED) != 0 ||
++        !all || !(all & (all - 1))) return 0;
++
++    uint64_t capacity[64] = {};
++    for (unsigned long i = 0; i < bits; ++i) {
++        if (!(all & (1ul << i))) continue;
++        char file[96];
++        std::snprintf(file, sizeof file, "/sys/devices/system/node/node%lu/meminfo", i);
++        FILE* f = std::fopen(file, "r");
++        if (!f) return 0;
++        unsigned long long kib = 0;
++        const int got = std::fscanf(f, "Node %*u MemTotal: %llu kB", &kib);
++        std::fclose(f);
++        if (got != 1) return 0;
++        capacity[i] = kib;
++    }
++    const auto plan = numa_stripes(all, capacity);
++    const int count = plan.nodes();
++    if (!count) return 0;
++    const int extra = std::popcount(plan.extra);
++    const auto stripe = [&](uint64_t offset, uint64_t len, unsigned long mask) {
++        return syscall(SYS_mbind, static_cast<uint8_t*>(p) + offset, len, MPOL_INTERLEAVE, &mask, bits, 0ul) == 0;
++    };
++    // The uniform case uses just one policy range per allocation.
++    if (!plan.extra) return stripe(0, bytes, all) ? count : 0;
++    uint64_t off = 0;
++    while (off < bytes) {
++        const uint64_t a = std::min(bytes - off, unit * (uint64_t) count);
++        if (!stripe(off, a, all)) break;
++        off += a;
++        const uint64_t b = std::min(bytes - off, unit * (uint64_t) extra);
++        if (b && !stripe(off, b, plan.extra)) break;
++        off += b;
++    }
++    if (off == bytes) return count;
++    if (off) (void) syscall(SYS_mbind, p, off, MPOL_DEFAULT, nullptr, 0ul, 0ul);
++#else
++    (void) p;
++    (void) bytes;
++#endif
++    return 0;
++}
++
+ void advise_hugepages(void* p, uint64_t bytes) {
+     constexpr uint64_t kHugePage = 2ull << 20;
+     if (p == nullptr || bytes < kHugePage) return;
 diff --git a/src/program/cli/flag_help.inc b/src/program/cli/flag_help.inc
-index 561032f68..29c0a2b67 100644
+index 561032f68..dbe3b361f 100644
 --- a/src/program/cli/flag_help.inc
 +++ b/src/program/cli/flag_help.inc
-@@ -127,6 +127,8 @@
+@@ -127,6 +127,9 @@
  "  --dmtp-weights FORMAT  the dmtp drafter's projections: nvfp4 (default) or bf16 (an A/B arm)\n"
  "  --draft-vocab FILE   the token list the DFlash 2 drafter scores (default: the model's list shipped in\n"
  "                       data/draft-vocab; none = the whole vocabulary)\n"
 +"  --elastic-expert-cache  let the growing KV cache borrow space from expert copies on the main GPU in peer mode\n"
 +"  --elastic-prefill    reuse prompt workspaces to fit larger chunks with --elastic-expert-cache\n"
++"  --elastic-decode     interleave RAM experts across NUMA nodes with --elastic-expert-cache\n"
  "  --draft-experts N    a DSpark drafter's experts per stage, by model (docs/configuration): one that keeps\n"
  "                       the N most routed by the shipped ranking takes 32, 64, 96 or 128 (default 32; 0 = all);\n"
  "                       one that caches hot experts on the main card takes its slots, 0 to 128 (more is 128;\n"
 diff --git a/src/program/generate/adapter.cpp b/src/program/generate/adapter.cpp
-index 78f83873d..69802aea7 100644
+index 78f83873d..d4ea83cf6 100644
 --- a/src/program/generate/adapter.cpp
 +++ b/src/program/generate/adapter.cpp
-@@ -434,6 +434,8 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
+@@ -434,6 +434,9 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
      lreq.vram_reserve_given = o.vram_reserve_given;
      lreq.spec = o.spec;
      lreq.draft = o.spec >= 2 && o.spec_oracle.empty();
 +    lreq.elastic_expert_cache = o.elastic_expert_cache;
 +    lreq.elastic_prefill = o.elastic_prefill;
++    lreq.elastic_decode = o.elastic_decode;
      lreq.drafter_device = o.drafter_device;
      lreq.profile_dir = basalt::platform::install_root() + "/data/profiles";
      lreq.draft_experts = o.draft_experts;
+diff --git a/tests/platform/memory_thp_test.cpp b/tests/platform/memory_thp_test.cpp
+index 0c9beaa7b..83c024c76 100644
+--- a/tests/platform/memory_thp_test.cpp
++++ b/tests/platform/memory_thp_test.cpp
+@@ -3,6 +3,7 @@
+ #include "memory_test_fixture.hpp"
+ 
+ #include "basalt/platform/memory.hpp"
++#include "basalt/platform/numa.hpp"
+ #include "basalt/platform/working_set.hpp"
+ 
+ #include "basalt/platform/file.hpp"
+@@ -39,6 +40,21 @@ int hugepages_hint_cases() {
+     constexpr uint64_t kHuge = 2ull << 20;
+     constexpr uint64_t kBytes = 2 * kHuge;
+ 
++    // Placement is per allocation. Disabled, unsupported and asymmetric topologies
++    // are deterministic here even on a single-node test host.
++    uint64_t sizes[64] = {64, 32, 64, 64};
++    fail |= numa_stripes(0, sizes).nodes() != 0 || numa_stripes(1, sizes).nodes() != 0;
++    const auto uneven = numa_stripes(15, sizes);
++    fail |= uneven.all != 15 || uneven.extra != 13;
++    fail |= numa_stripes(13, sizes).extra != 0 || numa_stripes(13, sizes).nodes() != 3;
++    fail |= numa_stripes(31, sizes).nodes() != 0;
++    sizes[1] = 63;
++    fail |= numa_stripes(15, sizes).extra != 0 || numa_stripes(15, sizes).nodes() != 4;
++    sizes[1] = 44;
++    fail |= numa_stripes(15, sizes).nodes() != 0;
++    fail |= interleave_ram(nullptr, kHuge) != 0;
++    std::printf("NUMA interleave plans: %s\n", fail ? "failed" : "ok");
++
+     advise_hugepages(nullptr, kHuge);
+     std::printf("hugepages hint %-54s -> returned\n", "null pointer");
+ 
