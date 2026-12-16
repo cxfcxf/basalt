@@ -1,92 +1,104 @@
 diff --git a/data/flags.toml b/data/flags.toml
-index 1354e4401..8a088027d 100644
+index 1354e4401..fdfdfaa64 100644
 --- a/data/flags.toml
 +++ b/data/flags.toml
-@@ -233,6 +233,9 @@ dmtp-weights.help = "the dmtp drafter's projections: nvfp4 (default) or bf16 (an
+@@ -233,6 +233,12 @@ dmtp-weights.help = "the dmtp drafter's projections: nvfp4 (default) or bf16 (an
  draft-vocab.flag = {value = "FILE", type = "string", models = ["inkling2"]}
  draft-vocab.help = "the token list the DFlash 2 drafter scores (default: the model's list shipped in\ndata/draft-vocab; none = the whole vocabulary)"
  draft-vocab.doc = {type = "file or `none`", default = "the shipped `data/draft-vocab/inkling2-dflash2.txt`", text = "Inkling 2 Mini only. The token list the DFlash 2 drafter scores; `none` scores the whole vocabulary."}
 +elastic-expert-cache.flag = {models = ["deepseek41"]}
-+elastic-expert-cache.help = "let the growing DeepSeek KV cache borrow space from expert copies on the main GPU in peer mode"
++elastic-expert-cache.help = "let the growing KV cache borrow space from expert copies on the main GPU in peer mode"
 +elastic-expert-cache.doc = {type = "boolean", default = "off", text = "DeepSeek with GPU mode peer and automatic cache sizing. The main GPU can use up to one slot per layer of future KV space for temporary expert copies. The KV cache can reclaim that space as the conversation grows. Long prompts may use smaller chunks to leave room for a full conversation. All routed experts still run. Use with the drafter on the main GPU."}
++elastic-prefill.flag = {models = ["deepseek41"]}
++elastic-prefill.help = "reuse prompt workspaces to fit larger chunks with --elastic-expert-cache"
++elastic-prefill.doc = {type = "boolean", default = "off", text = "Requires `elastic-expert-cache`. For long DeepSeek peer prompts with MMQ experts, reuse temporary buffers between attention and routed experts. Allow 2,048 or 4,096 tokens per chunk with at least 768 MiB left free or the configured reserve, whichever is larger. Smaller chunks remain available."}
  draft-experts.flag = {value = "N", type = "int", default = 32, models = ["deepseek41", "ernie55"]}
  draft-experts.help = "a DSpark drafter's experts per stage, by model (docs/configuration): one that keeps\nthe N most routed by the shipped ranking takes 32, 64, 96 or 128 (default {default}; 0 = all);\none that caches hot experts on the main card takes its slots, 0 to 128 (more is 128;\ndefault and any negative N: sized by the card's free VRAM)"
  draft-experts.doc = {type = "DeepSeek: 32, 64, 96, 128, or 0; ERNIE-5.5-Flash: 0 to 128", default = "DeepSeek 32; ERNIE-5.5-Flash sized by the main card's free VRAM", text = "DeepSeek and ERNIE-5.5-Flash. DeepSeek: experts each drafter stage keeps (`0` = all 128). ERNIE-5.5-Flash: hot drafter experts each stage caches on the main card (`0`: none; a larger value is 128; a negative one is the default)."}
 diff --git a/docs/configuration/basalt_config.schema.json b/docs/configuration/basalt_config.schema.json
-index 5c16fbb60..d2b31d57a 100644
+index 5c16fbb60..c0d8c6337 100644
 --- a/docs/configuration/basalt_config.schema.json
 +++ b/docs/configuration/basalt_config.schema.json
-@@ -168,6 +168,7 @@
+@@ -168,6 +168,8 @@
      "drafter": {"enum": ["mtp", "dflash2", "dmtp"], "description": "A pack with both an MTP and a DFlash 2 block drafter (Qwen4-35B-A3B): which one drafts. `dmtp`: the MTP drafts the first token and a DFlash 2 block the rest behind it. `dmtp` and `dflash2` do not run with a layer split."},
      "dmtp-weights": {"enum": ["bf16", "nvfp4"], "description": "the dmtp drafter's projections: nvfp4 (default) or bf16 (an A/B arm)"},
      "draft-vocab": {"type": ["string", "number"], "description": "Inkling 2 Mini only. The token list the DFlash 2 drafter scores; `none` scores the whole vocabulary."},
 +    "elastic-expert-cache": {"type": "boolean", "description": "DeepSeek with GPU mode peer and automatic cache sizing. The main GPU can use up to one slot per layer of future KV space for temporary expert copies. The KV cache can reclaim that space as the conversation grows. Long prompts may use smaller chunks to leave room for a full conversation. All routed experts still run. Use with the drafter on the main GPU."},
++    "elastic-prefill": {"type": "boolean", "description": "Requires `elastic-expert-cache`. For long DeepSeek peer prompts with MMQ experts, reuse temporary buffers between attention and routed experts. Allow 2,048 or 4,096 tokens per chunk with at least 768 MiB left free or the configured reserve, whichever is larger. Smaller chunks remain available."},
      "draft-experts": {"type": ["string", "number"], "description": "DeepSeek and ERNIE-5.5-Flash. DeepSeek: experts each drafter stage keeps (`0` = all 128). ERNIE-5.5-Flash: hot drafter experts each stage caches on the main card (`0`: none; a larger value is 128; a negative one is the default)."},
      "relaxed-drafting": {"type": ["boolean", "string", "number"], "description": "Flash-Next only. **Changes output.** Under sampling, keeps a draft the model gives probability P or more. Greedy, `logit_bias`, JSON and tool calls stay exact. [precision](../precision/qwen38-flash-next.md#relaxed-drafting)"},
      "route-tail-skip": {"type": ["boolean", "string", "number"], "description": "Flash-Next, Qwen4-35B-A3B, DeepSeek, Hy4-flash and ERNIE-5.5-Flash. **Changes output.** Skips experts no GPU holds when they rank R or lower in every window entry; alone, R is k-1. Flash-Next and Qwen4-35B-A3B: needs the device MoE tail. [precision](../precision/qwen38-flash-next.md#lossy-routing-flags)"},
 diff --git a/docs/configuration/index.md b/docs/configuration/index.md
-index 547b5652e..d1b10dbb9 100644
+index 547b5652e..5936d2340 100644
 --- a/docs/configuration/index.md
 +++ b/docs/configuration/index.md
-@@ -191,6 +191,7 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
+@@ -191,6 +191,8 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
  | `spec` | engine | integer | 8 (MTP), 6 (DeepSeek DSpark / Hy4 DFly2), 16 (Qwen3.8-27B), 8 (Inkling 2 Mini / ERNIE-5.5 DSpark), else 0 | Verify windows of at most N tokens (Qwen3.8-27B: up to 16). `0` or `1` turns it off. |
  | `drafter` | engine | `dmtp`, `dflash2`, `mtp` | `dmtp` on one card or beside a peer when the pack has its section, else `dflash2` there; `mtp` with a layer split | A pack with both an MTP and a DFlash 2 block drafter (Qwen4-35B-A3B): which one drafts. `dmtp`: the MTP drafts the first token and a DFlash 2 block the rest behind it. `dmtp` and `dflash2` do not run with a layer split. |
  | `draft-vocab` | engine | file or `none` | the shipped `data/draft-vocab/inkling2-dflash2.txt` | Inkling 2 Mini only. The token list the DFlash 2 drafter scores; `none` scores the whole vocabulary. |
 +| `elastic-expert-cache` | engine | boolean | off | DeepSeek with GPU mode peer and automatic cache sizing. The main GPU can use up to one slot per layer of future KV space for temporary expert copies. The KV cache can reclaim that space as the conversation grows. Long prompts may use smaller chunks to leave room for a full conversation. All routed experts still run. Use with the drafter on the main GPU. |
++| `elastic-prefill` | engine | boolean | off | Requires `elastic-expert-cache`. For long DeepSeek peer prompts with MMQ experts, reuse temporary buffers between attention and routed experts. Allow 2,048 or 4,096 tokens per chunk with at least 768 MiB left free or the configured reserve, whichever is larger. Smaller chunks remain available. |
  | `draft-experts` | engine | DeepSeek: 32, 64, 96, 128, or 0; ERNIE-5.5-Flash: 0 to 128 | DeepSeek 32; ERNIE-5.5-Flash sized by the main card's free VRAM | DeepSeek and ERNIE-5.5-Flash. DeepSeek: experts each drafter stage keeps (`0` = all 128). ERNIE-5.5-Flash: hot drafter experts each stage caches on the main card (`0`: none; a larger value is 128; a negative one is the default). |
  | `suffix-draft` | engine | tokens | 3 (`0` = the drafter only) | Every model but GLM. Prompt lookup: fill a window from an earlier repeat of at least N tokens. Its index takes host RAM by `max-context`: 64 MiB per slot at 262,144 tokens. |
  | `mtp-max-t` | engine | integer | 0 (= `spec`) | Flash-Next only. Caps the MTP's own windows. |
 diff --git a/include/basalt/model/adapter.hpp b/include/basalt/model/adapter.hpp
-index b8da40ae1..a58bdd12d 100644
+index b8da40ae1..20d502544 100644
 --- a/include/basalt/model/adapter.hpp
 +++ b/include/basalt/model/adapter.hpp
-@@ -112,6 +112,7 @@ struct LoadRequest {
+@@ -112,6 +112,8 @@ struct LoadRequest {
      bool vram_reserve_given = false;  ///< --vram-reserve-mib passed on the command line (honour even below a model's default floor)
      int spec = 0;                     ///< rows a decode window may hold (0 or 1: one)
      bool draft = false;               ///< run the drafter the pack carries, if any
 +    bool elastic_expert_cache = false;   ///< size temporary expert copies against a growing KV pool
++    bool elastic_prefill = false;       ///< reuse prompt workspaces for larger chunks
      int drafter_device = -1;          ///< diagnostic: the CUDA device it runs on (-1: the main card)
      std::string profile_dir;          ///< the engine's data/profiles, where a model finds the files its name keys
      int draft_experts = 32;           ///< the drafter's routed experts each stage keeps (0: all)
 diff --git a/include/basalt/model/flag_table.inc b/include/basalt/model/flag_table.inc
-index d473096d3..e8fcf1fcb 100644
+index d473096d3..4a98b09f8 100644
 --- a/include/basalt/model/flag_table.inc
 +++ b/include/basalt/model/flag_table.inc
 @@ -1,5 +1,5 @@
  // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
 -// table sha256 2fa0636827cfad22b054f681188853ff34db4325f49360eff348bec3b1bd6274
-+// table sha256 f2da4c2d8b66d4932b7a8ac8fcffdbe0fc257970748baf8e1ad6d778f8cc340e
++// table sha256 68a0136c84f2c7dbdee44de0a5e3a15f57cd3b84716916b3ca0e0e53c9f51121
  // models sha256 27409313a9addd8fc6878fe9d43672ffdec8bb84d9696dfe6da0c7adc59bfab1
  //
  // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
-@@ -57,6 +57,7 @@ BASALT_FLAG(dump_final_r, "--dump-final-r", String, false, false, 0x1, 0x0, 0, "
+@@ -57,6 +57,8 @@ BASALT_FLAG(dump_final_r, "--dump-final-r", String, false, false, 0x1, 0x0, 0, "
  BASALT_FLAG(dump_mixed, "--dump-mixed", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
  BASALT_FLAG(dump_residual, "--dump-residual", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
  BASALT_FLAG(dump_routing, "--dump-routing", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
 +BASALT_FLAG(elastic_expert_cache, "--elastic-expert-cache", Switch, false, false, 0x2, 0x0, 0, "", "", "basalt")
++BASALT_FLAG(elastic_prefill, "--elastic-prefill", Switch, false, false, 0x2, 0x0, 0, "", "", "basalt")
  BASALT_FLAG(eos_ids, "--eos-ids", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
  BASALT_FLAG(exp, "--exp", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
  BASALT_FLAG(expert_cache, "--expert-cache", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
 diff --git a/include/basalt/program/options.hpp b/include/basalt/program/options.hpp
-index a5796ad74..d965b0f29 100644
+index a5796ad74..b39e9e50e 100644
 --- a/include/basalt/program/options.hpp
 +++ b/include/basalt/program/options.hpp
-@@ -138,6 +138,7 @@ struct CommonOptions {
+@@ -138,6 +138,8 @@ struct CommonOptions {
      bool reproducible = false;
      std::string spec_oracle;
      int draft_experts = model::flag_default::draft_experts;   ///< --draft-experts N: the drafter's routed experts each stage keeps (0: all)
 +    bool elastic_expert_cache = false;   ///< let KV growth borrow VRAM from expert copies
++    bool elastic_prefill = false;       ///< reuse prompt workspaces for larger chunks
      int drafter_device = model::flag_default::diag_drafter_gpu;   ///< --diag-drafter-gpu N: the CUDA device it runs on (-1: the main card)
      bool diag_teacher = false;         ///< --diag-teacher: --spec-oracle's tokens go on whatever the picks
      bool diag_tier_frozen = false;     ///< --diag-tier-frozen: the VRAM tier keeps what it holds
 diff --git a/src/models/deepseek41/adapter.cpp b/src/models/deepseek41/adapter.cpp
-index 064b62cfa..84c885fb1 100644
+index 064b62cfa..8f6a7f75c 100644
 --- a/src/models/deepseek41/adapter.cpp
 +++ b/src/models/deepseek41/adapter.cpp
-@@ -84,6 +84,10 @@ public:
+@@ -84,6 +84,14 @@ public:
  
  
      bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
++        if (row.id == model::Flag::elastic_prefill) {
++            o.elastic_prefill = true;
++            return true;
++        }
 +        if (row.id == model::Flag::elastic_expert_cache) {
 +            o.elastic_expert_cache = true;
 +            return true;
@@ -94,10 +106,14 @@ index 064b62cfa..84c885fb1 100644
          if (row.id != model::Flag::draft_experts) return false;
          o.draft_experts = (int) value.number;
          return true;
-@@ -120,6 +124,12 @@ public:
+@@ -120,6 +128,16 @@ public:
              basalt::log::warn("basalt deepseek41", "--spec %d off: the pack has no dspark/gguf section", o.spec);
              o.spec = 0;
          }
++        if (o.elastic_prefill && !o.elastic_expert_cache) {
++            basalt::log::error("basalt deepseek41", "--elastic-prefill requires --elastic-expert-cache");
++            return 2;
++        }
 +        if (o.elastic_expert_cache && (o.gpu_mode != "peer" || o.drafter_device >= 0 ||
 +                                       o.kv_floor != 0 || o.expert_cache > 0 || o.diag_tier_vram >= 0)) {
 +            basalt::log::error("basalt deepseek41", "--elastic-expert-cache requires --gpu-mode peer, automatic expert sizing, "
@@ -107,6 +123,69 @@ index 064b62cfa..84c885fb1 100644
          const bool meta = opened && file.load_meta(err);
          const core::Json* kv = meta ? file.meta().get("gguf_kv") : nullptr;
          const core::Json* geo = meta ? file.meta().get("geometry") : nullptr;
+diff --git a/src/models/deepseek41/attn_batch.cpp b/src/models/deepseek41/attn_batch.cpp
+index 962c844c2..12ee53617 100644
+--- a/src/models/deepseek41/attn_batch.cpp
++++ b/src/models/deepseek41/attn_batch.cpp
+@@ -78,13 +78,19 @@ public:
+             if (f.host) cudaFreeHost(f.host);
+     }
+ 
+-    bool init(std::string& err) {
++    bool init(std::string& err, void* scratch) {
+         namespace mmq = basalt::prefill::mmq;
+         const size_t C = (size_t) cap_, S = kSub;
+         const Sizes z = sizes(c_.format);
+-        bool ok = alloc(&xq_, z.xq) && alloc(&kvraw_, z.kvraw) && alloc(&qr_, z.qr) && alloc(&q_, z.q) &&
+-                  alloc(&attn_, z.attn) && alloc(&oa_, z.oa) && alloc(&ident_, z.ident) && alloc(&stage_, z.stage) &&
+-                  alloc(&mws_, z.mws) && alloc(&cws_, z.cws) && alloc(&iws_, z.iws) &&
++        // Caller owns the scratch. Persistent positions, indices and the staged ring stay separate.
++        if (scratch) {
++            q_ = static_cast<float*>(scratch);
++            attn_ = q_ + z.q / sizeof(float);
++            iws_ = attn_ + z.attn / sizeof(float);
++        }
++        bool ok = alloc(&xq_, z.xq) && alloc(&kvraw_, z.kvraw) && alloc(&qr_, z.qr) && (scratch || alloc(&q_, z.q)) &&
++                  (scratch || alloc(&attn_, z.attn)) && alloc(&oa_, z.oa) && alloc(&ident_, z.ident) && alloc(&stage_, z.stage) &&
++                  alloc(&mws_, z.mws) && alloc(&cws_, z.cws) && (scratch || alloc(&iws_, z.iws)) &&
+                   alloc(&d_pos_buf_, 5 * C * 4) && alloc(&ids_, C * kTopK * 4) && alloc(&idn_, C * 4) &&
+                   alloc(&cand_, C * kMaxCandBlocks * 4) && alloc(&cand_n_, C * 4) &&
+                   cudaHostAlloc((void**) &h_pos_, 5 * C * 4, cudaHostAllocPortable) == cudaSuccess &&
+@@ -411,12 +417,17 @@ uint64_t attn_batch_fixed_bytes(CacheFormat format) {
+     return z.xq + z.kvraw + z.qr + z.q + z.attn + z.oa + z.ident + z.stage + z.mws + z.cws + z.iws + 2 * z.fixed;
+ }
+ 
++uint64_t attn_batch_scratch_bytes(CacheFormat format) {
++    const Sizes z = sizes(format);
++    return z.q + z.attn + z.iws;
++}
++
+ uint64_t attn_batch_token_bytes() { return kTokenBytes; }
+ 
+ std::unique_ptr<AttnBatch> make_attn_batch(const DsModel& model, const AttnCaches& caches, int max_tokens, int max_positions,
+-                                           std::string& err) {
++                                           std::string& err, void* scratch) {
+     auto p = std::make_unique<Impl>(model, caches, max_tokens, max_positions);
+-    if (!p->init(err)) return nullptr;
++    if (!p->init(err, scratch)) return nullptr;
+     return p;
+ }
+ 
+diff --git a/src/models/deepseek41/attn_batch.hpp b/src/models/deepseek41/attn_batch.hpp
+index c7a44f035..6a4cae3f5 100644
+--- a/src/models/deepseek41/attn_batch.hpp
++++ b/src/models/deepseek41/attn_batch.hpp
+@@ -38,7 +38,9 @@ public:
+ /// The workspaces of a batch of up to `max_tokens` tokens per call. They are a prompt's workspaces: opened and
+ /// released with the others, and counted with them (attn_batch_fixed_bytes + attn_batch_token_bytes per token).
+ std::unique_ptr<AttnBatch> make_attn_batch(const DsModel& model, const AttnCaches& caches, int max_tokens, int max_positions,
+-                                           std::string& err);
++                                           std::string& err, void* scratch = nullptr);
++/// Bytes borrowed from the layer stream until the attention output is complete.
++uint64_t attn_batch_scratch_bytes(CacheFormat format);
+ uint64_t attn_batch_fixed_bytes(CacheFormat format);
+ uint64_t attn_batch_token_bytes();
+ 
 diff --git a/src/models/deepseek41/context_policy.hpp b/src/models/deepseek41/context_policy.hpp
 index b6f79d197..31ad09bc1 100644
 --- a/src/models/deepseek41/context_policy.hpp
@@ -165,6 +244,19 @@ index 62a4eb890..30e23eb82 100644
      CHECK(cache_bytes(0, {}, F8) == 0);
      CHECK(cell_format(F8) == 1 && cell_format(F16) == 0);
      CacheFormat f = F16;
+diff --git a/src/models/deepseek41/layer_ops.hpp b/src/models/deepseek41/layer_ops.hpp
+index 04ff00dc1..5e72d4997 100644
+--- a/src/models/deepseek41/layer_ops.hpp
++++ b/src/models/deepseek41/layer_ops.hpp
+@@ -78,7 +78,7 @@ public:
+     }
+     /// The workspaces of attention_batch and compress_batch for chunks of up to `max_tokens`: a prompt's, opened and
+     /// released with its other workspaces so the expert tier plans for them.
+-    virtual bool open_batch(int max_tokens, std::string& err) { (void) max_tokens; (void) err; return true; }
++    virtual bool open_batch(int max_tokens, std::string& err, void* = nullptr) { (void) max_tokens; (void) err; return true; }
+     virtual void close_batch() {}
+     /// The expert tier (VRAM slots and the pinned RAM copy), opened on first use; null when this implementation has none.
+     virtual core::ExpertTier* expert_tier(std::string& err) { (void) err; return nullptr; }
 diff --git a/src/models/deepseek41/memory_plan.cpp b/src/models/deepseek41/memory_plan.cpp
 index 27bc33f50..f9af75ef4 100644
 --- a/src/models/deepseek41/memory_plan.cpp
@@ -195,7 +287,7 @@ index 27bc33f50..f9af75ef4 100644
      for (const core::ExpertTierSpec::Layer& l : spec.layers) t.blob.push_back(l.blob_bytes);
      t.n_expert = g.n_expert;
 diff --git a/src/models/deepseek41/model.cpp b/src/models/deepseek41/model.cpp
-index 20485ae84..64b5e38fa 100644
+index 20485ae84..224854e4b 100644
 --- a/src/models/deepseek41/model.cpp
 +++ b/src/models/deepseek41/model.cpp
 @@ -190,6 +190,16 @@ uint64_t DsModel::context_bytes(int card) const {
@@ -215,7 +307,16 @@ index 20485ae84..64b5e38fa 100644
  int64_t DsModel::keep_positions(int64_t backed) const {
      return prefillp::keep_positions(backed, cache_ratios(pack_.geo), cache_format_);
  }
-@@ -786,9 +796,14 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
+@@ -365,6 +375,8 @@ prefillp::Dims DsModel::prompt_dims() const {
+         // double-buffered FP16 gate/up [2*n_ff, n_embd] + down [n_embd, n_ff] + 32 MiB cuBLAS room
+         d.stq_dq_bytes = 2ull * (3ull * (uint64_t) g.n_embd * (uint64_t) g.n_ff_exp * 2ull) + (32ull << 20);
+     }
++    d.elastic_prefill = tiers_.elastic_expert_cache && tiers_.elastic_prefill && !has_stq && g.n_shared <= 1;
++    if (d.elastic_prefill) d.attn_scratch_bytes = attn_batch_scratch_bytes(cache_format_);
+     d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_);
+     d.attn_token_bytes = attn_batch_token_bytes();
+     return d;
+@@ -786,9 +798,14 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
      for (int c = 0; r.ok() && c < cards(); ++c) {
          uint64_t free_b = 0;
          if (!card_free(c, free_b)) break;
@@ -246,9 +347,27 @@ index 42532b625..71343d259 100644
      model::SplitSpec split_spec(const model::GpuCards& c) const override;
      bool split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) override;
 diff --git a/src/models/deepseek41/ops_kernels.cpp b/src/models/deepseek41/ops_kernels.cpp
-index e213e37eb..a508a88a2 100644
+index e213e37eb..5cc539f9f 100644
 --- a/src/models/deepseek41/ops_kernels.cpp
 +++ b/src/models/deepseek41/ops_kernels.cpp
+@@ -234,7 +234,7 @@ bool KernelOps::attention_batch(int il, int64_t pos0, int n_tokens, const int32_
+     return batch_->run(il, pos0, n_tokens, x, out, stream, err);
+ }
+ 
+-bool KernelOps::open_batch(int max_tokens, std::string& err) {
++bool KernelOps::open_batch(int max_tokens, std::string& err, void* scratch) {
+     core::OnDevice here(dev_);   // the batch attention's workspaces live on this card
+     batch_.reset();
+     AttnCaches c;
+@@ -247,7 +247,7 @@ bool KernelOps::open_batch(int max_tokens, std::string& err) {
+     c.freq[0] = freq_[0];
+     c.freq[1] = freq_[1];
+     c.rope = rope_;
+-    batch_ = make_attn_batch(m_, c, max_tokens, ctx_, err);
++    batch_ = make_attn_batch(m_, c, max_tokens, ctx_, err, scratch);
+     return batch_ != nullptr;
+ }
+ 
 @@ -483,8 +483,8 @@ core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
      // the caches of one full-context conversation grow into the reserve beside the copies (the slots' caches beside it
      // come from the KV pool as they grow, the tier giving its copies way); a prompt borrows the copies; a card of a
@@ -275,11 +394,155 @@ index 093f56ef4..8e86c5ff0 100644
      tier_ = t;
      shared = {std::move(t), h_x_, h_rows_};
      return true;
+diff --git a/src/models/deepseek41/ops_kernels_internal.hpp b/src/models/deepseek41/ops_kernels_internal.hpp
+index a433a1b87..7bedafcb9 100644
+--- a/src/models/deepseek41/ops_kernels_internal.hpp
++++ b/src/models/deepseek41/ops_kernels_internal.hpp
+@@ -221,7 +221,7 @@ public:
+     }
+     bool attention_batch(int il, int64_t pos0, int n_tokens, const int32_t*, const float* x, float* out, int,
+                          void* stream, std::string& err) override;
+-    bool open_batch(int max_tokens, std::string& err) override;
++    bool open_batch(int max_tokens, std::string& err, void* scratch = nullptr) override;
+     void close_batch() override;
+     bool batch_open(std::string& err) const;
+ 
+diff --git a/src/models/deepseek41/prefill.cpp b/src/models/deepseek41/prefill.cpp
+index a8a482fc2..88ae44ae7 100644
+--- a/src/models/deepseek41/prefill.cpp
++++ b/src/models/deepseek41/prefill.cpp
+@@ -125,7 +125,17 @@ public:
+             cd.ffn = make_prefill_ffn(m_, *op_[c], cap_, err, nc_ > 1 ? c : 0);
+             if (!cd.ffn) return false;
+             if (!op_[c]->expert_tier(err)) return false;   // the FFN has it open by now
+-            cd.batch_open = op_[c]->open_batch(cap_, err);
++            // The attention hc_post consumes x before routing starts. The FFN hc_post
++            // replaces x only after weighted_sum_tokens has consumed the routed rows.
++            // All these operations run in order on this card's layer stream.
++            float* rows = cd.ffn->shared_rows();
++            void* scratch = nullptr;
++            if (rows) {
++                cd.x = rows;
++                cd.kv_dev = rows + C * (size_t) g_.n_used * n;
++                if (prefillp::shared_attn_bytes(m_.prompt_dims(), cap_)) scratch = rows + C * 4 * n;
++            }
++            cd.batch_open = op_[c]->open_batch(cap_, err, scratch);
+             if (!cd.batch_open) return false;
+             auto buf = [&](auto*& p, size_t count) {
+                 void* v = nullptr;
+@@ -139,7 +149,7 @@ public:
+             // - attn dies at attention hc_post before moe is written by routed FFN.
+             // - cur dies at ffn hc_pre_rms_norm before sh is written by shared FFN.
+             // - normed dies after shared+routed FFN read it, before sum = moe + sh is written (add keeps 3 disjoint pointers).
+-            bool ok = buf(cd.x, C * 4 * n) && buf(cd.kv_dev, C * 5 * n) && buf(cd.cur, C * n) && buf(cd.normed, C * n) &&
++            bool ok = (rows || (buf(cd.x, C * 4 * n) && buf(cd.kv_dev, C * 5 * n))) && buf(cd.cur, C * n) && buf(cd.normed, C * n) &&
+                       buf(cd.coef_a, C * kHcCoef) && buf(cd.coef_f[0], C * kHcCoef) && buf(cd.coef_f[1], C * kHcCoef) &&
+                       buf(cd.hc_ws, hc_mixes_workspace_floats(cap_)) && buf(cd.rlogits, C * (size_t) g_.n_expert) &&
+                       buf(cd.rw, C * 8) && buf(cd.ids, C * 8) &&
+diff --git a/src/models/deepseek41/prefill_ffn.cpp b/src/models/deepseek41/prefill_ffn.cpp
+index 54fcd551e..35c12f565 100644
+--- a/src/models/deepseek41/prefill_ffn.cpp
++++ b/src/models/deepseek41/prefill_ffn.cpp
+@@ -65,6 +65,11 @@ bool PrefillFfnImpl::init(std::string& err) {
+     slot_ = host.slot;   // the products step from expert to expert in whole blocks of the layer's two formats
+     const size_t K = (size_t) g_.n_used, n = (size_t) g_.n_embd;
+     max_rows_ = prefillp::stage_rows(K, cap_);
++    if (m_.tiers().elastic_prefill) {
++        const auto dims = m_.prompt_dims();
++        compact_ = prefillp::compact(dims, cap_);
++        max_rows_ = prefillp::launch_rows(dims, cap_);
++    }
+     const size_t E = (size_t) cap_ * K, R = (size_t) max_rows_, ff = (size_t) g_.n_ff_exp;
+     const size_t bnd_cap = 2 * (size_t) g_.n_expert + 16;
+     // the largest q8 buffer either product reads; xq_tok_ holds the chunk's quantized inputs once per layer.
+@@ -79,7 +84,7 @@ bool PrefillFfnImpl::init(std::string& err) {
+                            (!has_stq_ || dev(x_f16_, (size_t) cap_ * n * sizeof(uint16_t)))));
+     const size_t gu_bytes = R * 2 * ff * 4;
+     ok = ok && dev(gu_, gu_bytes);
+-    ok = ok && dev(ident_, E * 4) && dev(rows_, E * n * 4) && dev(map_, E * 4) && dev(sbnd_, 8 * 4) &&
++    ok = ok && dev(ident_, E * 4) && dev(rows_, (E + (compact_ ? 5 * (size_t) cap_ : 0)) * n * 4) && dev(map_, E * 4) && dev(sbnd_, 8 * 4) &&
+          dev(bnd_all_, bnd_cap * 4);
+     if (has_stq_) {
+         stq_v8_plan_words_ = (12 * (size_t) g_.n_expert + 16) & ~size_t(1);   // 8-byte aligned per buf
+diff --git a/src/models/deepseek41/prefill_ffn.hpp b/src/models/deepseek41/prefill_ffn.hpp
+index 4181231a6..6e5aabe21 100644
+--- a/src/models/deepseek41/prefill_ffn.hpp
++++ b/src/models/deepseek41/prefill_ffn.hpp
+@@ -52,6 +52,8 @@ void swiglu_interleaved_clamped_f16(const float* gu, uint16_t* h, int64_t rows,
+ class PrefillFfn {
+ public:
+     virtual ~PrefillFfn() = default;
++    /// During elastic prefill the routed rows and the five Engram streams form one allocation.
++    virtual float* shared_rows() const { return nullptr; }
+     /// Starts async D2H of router `ids` on a side stream right after the router kernel on `stream`, and primes the
+     /// ahead-prefetch stream on layer 0 of a long chunk so `shared()` executes while `ids` transfers.
+     virtual void prepare_routed(int layer, int n_tokens, const int32_t* ids, void* stream) = 0;
+diff --git a/src/models/deepseek41/prefill_ffn_internal.hpp b/src/models/deepseek41/prefill_ffn_internal.hpp
+index 34cea59f9..12f9d19e2 100644
+--- a/src/models/deepseek41/prefill_ffn_internal.hpp
++++ b/src/models/deepseek41/prefill_ffn_internal.hpp
+@@ -96,6 +96,8 @@ public:
+         : m_(m), g_(m.geo()), ops_(ops), cap_(cap), device_(m.card_device(card)), tier_lo_(m.tier_lo(card)) {}
+     // prefill_ffn.cpp
+     ~PrefillFfnImpl() override;
++    float* shared_rows() const override { return compact_ ? rows_ : nullptr; }
++    bool compact_ = false;
+     bool init(std::string& err);
+     void chunk_layers(const std::vector<int>& tokens) override;
+     void prepare_routed(int il, int T, const int32_t* ids, void* stream) override;
 diff --git a/src/models/deepseek41/prefill_plan.hpp b/src/models/deepseek41/prefill_plan.hpp
-index f1aab5e78..43aa64b95 100644
+index f1aab5e78..b6ae381ae 100644
 --- a/src/models/deepseek41/prefill_plan.hpp
 +++ b/src/models/deepseek41/prefill_plan.hpp
-@@ -101,6 +101,19 @@ inline uint64_t chunk_bytes(const Dims& d, int chunk, int tokens) {
+@@ -53,6 +53,8 @@ struct Dims {
+     uint64_t expert_blob_bytes = 0;   // the largest expert
+     uint64_t engram_row_bytes = 0;    // one token's raw Engram rows, staged for the card to expand
+     uint64_t attn_fixed_bytes = 0, attn_token_bytes = 0;   // the batched attention's workspaces
++    bool elastic_prefill = false;
++    uint64_t attn_scratch_bytes = 0;   // q, attention output and index scratch used only inside attention
+     uint64_t stq_dq_bytes = 0;        // double-buffered FP16 dequant weights + cuBLAS room for STQ/EXL3 packs (0 otherwise)
+ };
+ 
+@@ -74,9 +76,25 @@ inline int64_t stage_rows(int64_t n_used, int chunk) {
+     return rows < least ? least : rows > kStageRows ? kStageRows : rows;
+ }
+ 
++// The four residual streams fit inside the routed rows. The indexer and the attention
++// projections can use the gap after them plus the space for the next four streams.
++// The final n columns of kv_dev hold the live attention output and are never borrowed.
++inline bool compact(const Dims& d, int chunk) {
++    return d.elastic_prefill && !d.stq_dq_bytes && d.n_used >= 4 && (chunk == kGridChunk || chunk == kGridChunk / 2);
++}
++inline uint64_t shared_attn_bytes(const Dims& d, int chunk) {
++    const uint64_t room = (uint64_t) chunk * (uint64_t) d.n_used * (uint64_t) d.n_embd * 4;
++    return compact(d, chunk) && room >= d.attn_scratch_bytes ? d.attn_scratch_bytes : 0;
++}
++inline int64_t launch_rows(const Dims& d, int chunk) {
++    // A single hot expert may receive every token. The launcher splits groups at the row limit.
++    if (compact(d, chunk)) return chunk == kGridChunk ? kGridChunk : 6 * kShortChunk;
++    return stage_rows(d.n_used, chunk);
++}
++
+ /// Device bytes that do not: the expert launch buffers and the staged blobs, the attention's sub-chunk buffers.
+ inline uint64_t fixed_bytes(const Dims& d, int chunk) {
+-    const uint64_t R = (uint64_t) stage_rows(d.n_used, chunk);
++    const uint64_t R = (uint64_t) launch_rows(d, chunk);
+     const uint64_t q8 = (uint64_t) d.n_embd * R * 36 / 32 + (uint64_t) d.n_ff_exp * R * 36 / 32;
+     // STQ/EXL3 prefill stages one expert per ring slot (not kStageExperts=32 for MMQ), freeing ~960 MiB/card.
+     const uint64_t stage_exp = d.stq_dq_bytes > 0 ? 1ull : (uint64_t) kStageExperts;
+@@ -84,7 +102,10 @@ inline uint64_t fixed_bytes(const Dims& d, int chunk) {
+            d.stq_dq_bytes;
+ }
+ 
+-inline uint64_t workspace_bytes(const Dims& d, int chunk) { return fixed_bytes(d, chunk) + per_token_bytes(d) * (uint64_t) chunk; }
++inline uint64_t workspace_bytes(const Dims& d, int chunk) {
++    const uint64_t x = compact(d, chunk) ? 4 * (uint64_t) d.n_embd * (uint64_t) chunk * 4 : 0;
++    return fixed_bytes(d, chunk) + per_token_bytes(d) * (uint64_t) chunk - x - shared_attn_bytes(d, chunk);
++}
+ 
+ /// Device bytes of the long chunks' staged groups of experts, ahead of their products.
+ inline uint64_t ahead_bytes(const Dims& d) { return kAheadSlots * d.expert_blob_bytes * kStageExperts; }
+@@ -101,6 +122,19 @@ inline uint64_t chunk_bytes(const Dims& d, int chunk, int tokens) {
      return workspace_bytes(d, chunk) + (d.stq_dq_bytes == 0 && pairs >= kAheadPairs ? ahead_bytes(d) : 0);
  }
  
@@ -299,11 +562,69 @@ index f1aab5e78..43aa64b95 100644
  /// The largest chunk a prompt of `tokens` can use (halving from `max_chunk`, never below `min_chunk`) that leaves `margin` free.
  inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int tokens, int max_chunk = kMaxChunk, int min_chunk = kMinChunk) {
      Fit f;
+@@ -117,6 +151,18 @@ inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int t
+     return f;
+ }
+ 
++// Only spend headroom to move up a grid step. Keep the tier's explicit floor and
++// check the selected reserve again against the real allocations in make_prefill_fit.
++inline uint64_t prompt_margin(const Dims& d, int chunk, uint64_t free, uint64_t floor, int tokens) {
++    if (compact(d, chunk)) {
++        const uint64_t need = chunk_bytes(d, chunk, tokens);
++        for (uint64_t margin : {kMargin, uint64_t(896) << 20})
++            if (free >= need + std::max(floor, margin)) return std::max(floor, margin);
++        return std::max(floor, uint64_t(768) << 20);
++    }
++    return std::max(floor, kMargin);
++}
++
+ /// Positions the caches keep when a new sequence starts with `backed` positions mapped: all of them when giving the
+ /// rest back would free little, else `kKeepPositions`.
+ inline int64_t keep_positions(int64_t backed, const std::vector<int>& ratios, CacheFormat f) {
 diff --git a/src/models/deepseek41/prefill_plan_test.cpp b/src/models/deepseek41/prefill_plan_test.cpp
-index 912e090f2..88959b17a 100644
+index 912e090f2..977403695 100644
 --- a/src/models/deepseek41/prefill_plan_test.cpp
 +++ b/src/models/deepseek41/prefill_plan_test.cpp
-@@ -45,6 +45,18 @@ int main() {
+@@ -38,6 +38,38 @@ int main() {
+     d.n_embd = 5120; d.n_used = 6; d.n_expert = 256; d.n_ff_exp = 2304; d.engram_cols = 8 * 256;
+     d.expert_blob_bytes = 6ull << 20;
+ 
++    {
++        constexpr uint64_t MiB = 1ull << 20;
++        Dims a = d;
++        a.attn_scratch_bytes = 416 * MiB;
++        a.attn_fixed_bytes = 480 * MiB;
++        Dims b = a;
++        b.elastic_prefill = true;
++        for (int cap : {256, 512, 1024, 8192, 16384})
++            CHECK(workspace_bytes(b, cap) == workspace_bytes(a, cap));
++        CHECK(launch_rows(b, 4096) == 4096 && launch_rows(b, 2048) == 6144);
++        CHECK(shared_attn_bytes(b, 4096) == 416 * MiB && shared_attn_bytes(b, 2048) == 0);
++        CHECK(workspace_bytes(a, 4096) - workspace_bytes(b, 4096) ==
++              736 * MiB + fixed_bytes(a, 4096) - fixed_bytes(b, 4096));
++        CHECK(workspace_bytes(a, 2048) - workspace_bytes(b, 2048) ==
++              160 * MiB + fixed_bytes(a, 2048) - fixed_bytes(b, 2048));
++        const uint64_t need = chunk_bytes(b, 4096, 900000);
++        CHECK(prompt_margin(b, 4096, need + GiB, 0, 900000) == GiB);
++        CHECK(prompt_margin(b, 4096, need + 896 * MiB, 0, 900000) == 896 * MiB);
++        CHECK(prompt_margin(b, 4096, need + 895 * MiB, 0, 900000) == 768 * MiB);
++        CHECK(prompt_margin(b, 4096, need, 960 * MiB, 900000) == 960 * MiB);
++        CHECK(prompt_margin(b, 1024, need, 0, 900000) == kMargin);
++        CHECK(prompt_margin(a, 4096, need, 0, 900000) == kMargin);
++        b.attn_scratch_bytes = 480 * MiB;
++        CHECK(shared_attn_bytes(b, 4096) == 480 * MiB);
++        ++b.attn_scratch_bytes;
++        CHECK(shared_attn_bytes(b, 4096) == 0);
++        b.stq_dq_bytes = a.stq_dq_bytes = GiB;
++        CHECK(workspace_bytes(b, 4096) == workspace_bytes(a, 4096));
++        b.stq_dq_bytes = 0;
++        b.n_used = 3;
++        CHECK(!compact(b, 4096));
++    }
+     CHECK(per_token_bytes(d) > 0 && fixed_bytes(d, 1024) > 0);
+     CHECK(workspace_bytes(d, 8192) - workspace_bytes(d, 4096) == per_token_bytes(d) * 4096);
+     // a short chunk's launches hold its rows only; the long ones are capped
+@@ -45,6 +77,18 @@ int main() {
      CHECK(stage_rows(6, 2048) == 2048 * 6 && stage_rows(6, 16384) == kStageRows);
      CHECK(fixed_bytes(d, 1024) < fixed_bytes(d, 4096));
  
@@ -370,6 +691,73 @@ index 37634e74c..e48b379b5 100644
      std::vector<cudaGraphExec_t> head_g_, tail_g_;
      core::ExpertTier* lossy_ = nullptr;   ///< in a decode window with --route-tail-skip / --route-prior on: the tier
      static constexpr int kHistoryCap = 4096;
+diff --git a/src/models/deepseek41/session_prompt.cpp b/src/models/deepseek41/session_prompt.cpp
+index 370cc1b78..bb59027ee 100644
+--- a/src/models/deepseek41/session_prompt.cpp
++++ b/src/models/deepseek41/session_prompt.cpp
+@@ -282,6 +282,15 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
+     // reads it without lending the VRAM expert tier
+     int plan_t = beside ? prefillp::kShortChunk : tokens;   // the token count the standing plan was made for
+     prefillp::Fit fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
++    if (!beside && d.elastic_prefill) {
++        for (int c : {prefillp::kGridChunk, prefillp::kGridChunk / 2}) {
++            if (c <= fit.chunk || c / 2 >= plan_t) continue;
++            if (prefillp::chunk_bytes(d, c, plan_t) + prefillp::prompt_margin(d, c, free_b, floor_b, plan_t) <= free_b) {
++                fit.chunk = c;
++                break;
++            }
++        }
++    }
+     if (beside && !fit.chunk && tokens < plan_t) {
+         plan_t = tokens;
+         fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
+@@ -295,15 +304,24 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
+         LayerOps* ops_a[2] = {op_[0].get(), op_[1].get()};
+         void* sts[2] = {stream_on(0), stream_on(head_)};
+         prefill_ = split_ ? make_prefill(m_, ops_a, sts, cap, e) : make_prefill(m_, *op_[0], stream_on(0), cap, e);
+-        const uint64_t after = prefillp::chunk_bytes(d, cap, plan_t) - prefillp::workspace_bytes(d, cap) + margin;
++        const uint64_t keep = beside ? margin : prefillp::prompt_margin(d, cap, free_b, floor_b, plan_t);
++        const uint64_t after = prefillp::chunk_bytes(d, cap, plan_t) - prefillp::workspace_bytes(d, cap) + keep;
++        uint64_t left = free_b;
+         bool fits = prefill_ != nullptr;
+         for (int c = 0; fits && c < nc_; ++c) {
+             uint64_t f = 0;
+             std::string w;
+             fits = core::device_memory(m_.card_device(c), f, total_b, w) && f >= after;
++            left = std::min(left, f);
+         }
+         if (fits) {
+             cudaGetLastError();   // a larger size that did not fit left its error behind
++            if (d.elastic_prefill && !beside)
++                basalt::log::info("basalt deepseek41", "elastic prefill: chunk %d, %lld rows, %llu MiB shared attention, "
++                                  "%llu to %llu MiB free (reserve %llu MiB)", cap, (long long) prefillp::launch_rows(d, cap),
++                                  (unsigned long long) (prefillp::shared_attn_bytes(d, cap) >> 20),
++                                  (unsigned long long) (free_b >> 20), (unsigned long long) (left >> 20),
++                                  (unsigned long long) (keep >> 20));
+             if (short_prompt_) holder = this;
+             return true;
+         }
+@@ -329,8 +347,18 @@ void Session::lend_tiers(uint64_t need_bytes) {
+     for (int c = 0; c < nc_; ++c) {
+         core::OnDevice here(cs_[(size_t) c].dev);
+         if (core::ExpertTier* t = op_[(size_t) c]->expert_tier(te)) {
+-            if (need_bytes > 0 && t->partial_lend() && t->lend(need_bytes)) continue;
+-            t->lend_all();
++            const bool trace = m_.tiers().elastic_prefill;
++            const int64_t before = trace ? t->slots() : 0;
++            size_t free_before = 0, free_after = 0, total = 0;
++            if (before) cudaMemGetInfo(&free_before, &total);
++            const bool partial = need_bytes > 0 && t->partial_lend() && t->lend(need_bytes);
++            if (!partial) t->lend_all();
++            if (before && before != t->slots()) {
++                cudaMemGetInfo(&free_after, &total);
++                basalt::log::info("basalt deepseek41", "elastic prefill: %s loan, %lld to %lld copies, %zu to %zu MiB free",
++                                  t->slots() ? "partial" : "full", (long long) before, (long long) t->slots(),
++                                  free_before >> 20, free_after >> 20);
++            }
+         }
+     }
+ }
 diff --git a/src/models/deepseek41/session_step.cpp b/src/models/deepseek41/session_step.cpp
 index 7e19af72d..8c32d1fa9 100644
 --- a/src/models/deepseek41/session_step.cpp
@@ -420,26 +808,28 @@ index 7e19af72d..8c32d1fa9 100644
      if (split_ && cs_[(size_t) head_].lossy) cs_[(size_t) head_].lossy->publish_held(cs_[(size_t) head_].stream);
      const bool graphs =
 diff --git a/src/program/cli/flag_help.inc b/src/program/cli/flag_help.inc
-index 561032f68..9c6e4780d 100644
+index 561032f68..29c0a2b67 100644
 --- a/src/program/cli/flag_help.inc
 +++ b/src/program/cli/flag_help.inc
-@@ -127,6 +127,7 @@
+@@ -127,6 +127,8 @@
  "  --dmtp-weights FORMAT  the dmtp drafter's projections: nvfp4 (default) or bf16 (an A/B arm)\n"
  "  --draft-vocab FILE   the token list the DFlash 2 drafter scores (default: the model's list shipped in\n"
  "                       data/draft-vocab; none = the whole vocabulary)\n"
-+"  --elastic-expert-cache  let the growing DeepSeek KV cache borrow space from expert copies on the main GPU in peer mode\n"
++"  --elastic-expert-cache  let the growing KV cache borrow space from expert copies on the main GPU in peer mode\n"
++"  --elastic-prefill    reuse prompt workspaces to fit larger chunks with --elastic-expert-cache\n"
  "  --draft-experts N    a DSpark drafter's experts per stage, by model (docs/configuration): one that keeps\n"
  "                       the N most routed by the shipped ranking takes 32, 64, 96 or 128 (default 32; 0 = all);\n"
  "                       one that caches hot experts on the main card takes its slots, 0 to 128 (more is 128;\n"
 diff --git a/src/program/generate/adapter.cpp b/src/program/generate/adapter.cpp
-index 78f83873d..743bd5078 100644
+index 78f83873d..69802aea7 100644
 --- a/src/program/generate/adapter.cpp
 +++ b/src/program/generate/adapter.cpp
-@@ -434,6 +434,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
+@@ -434,6 +434,8 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
      lreq.vram_reserve_given = o.vram_reserve_given;
      lreq.spec = o.spec;
      lreq.draft = o.spec >= 2 && o.spec_oracle.empty();
 +    lreq.elastic_expert_cache = o.elastic_expert_cache;
++    lreq.elastic_prefill = o.elastic_prefill;
      lreq.drafter_device = o.drafter_device;
      lreq.profile_dir = basalt::platform::install_root() + "/data/profiles";
      lreq.draft_experts = o.draft_experts;

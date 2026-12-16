@@ -436,6 +436,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.spec = o.spec;
     lreq.draft = o.spec >= 2 && o.spec_oracle.empty();
     lreq.elastic_expert_cache = o.elastic_expert_cache;
+    lreq.elastic_prefill = o.elastic_prefill;
     lreq.drafter_device = o.drafter_device;
     lreq.profile_dir = basalt::platform::install_root() + "/data/profiles";
     lreq.draft_experts = o.draft_experts;

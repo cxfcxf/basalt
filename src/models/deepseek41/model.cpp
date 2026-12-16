@@ -384,6 +384,8 @@ prefillp::Dims DsModel::prompt_dims() const {
         // double-buffered FP16 gate/up [2*n_ff, n_embd] + down [n_embd, n_ff] + 32 MiB cuBLAS room
         d.stq_dq_bytes = 2ull * (3ull * (uint64_t) g.n_embd * (uint64_t) g.n_ff_exp * 2ull) + (32ull << 20);
     }
+    d.elastic_prefill = tiers_.elastic_expert_cache && tiers_.elastic_prefill && !has_stq && g.n_shared <= 1;
+    if (d.elastic_prefill) d.attn_scratch_bytes = attn_batch_scratch_bytes(cache_format_);
     d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_);
     d.attn_token_bytes = attn_batch_token_bytes();
     return d;
