@@ -37,7 +37,7 @@ public:
         return f;
     }
     program::grammar::ReplyForm reply_form() const override { return {"[THINK]", "[/THINK]", "", "", true}; }
-    KvFormats kv_formats() const override { return {{"bf16"}}; }
+    KvFormats kv_formats() const override { return {{"fp8"}}; }
     bool apply_flag(const FlagRow& row, const FlagValue& value, FlagArgs&, program::CommonOptions&, int&) const override {
         if (row.id != Flag::expert_profile_save)
             return false;
@@ -56,7 +56,7 @@ public:
             return 2;
         }
         if (o.kv.empty())
-            o.kv = "bf16";
+            o.kv = "fp8";
         return check_kv(kv_formats(), o.kv, "basalt mistral5");
     }
 };

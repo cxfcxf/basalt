@@ -231,8 +231,8 @@ void Engine::prepare(const model::LoadRequest& req, core::LoadPlan& reads) {
     auto mat = [&](const std::string& name, int n, int cols) { return joined_mat(cols, {{name, n}}); };
 
     auto cells_of = [&](Layer& l) {
-        l.bank.kv = a.allocate<B>(size_t(ctx) * kv_row);
-        l.bank.idx = a.allocate<B>(size_t(ctx) * idx_row);
+        l.bank.kv = a.allocate<uint8_t>(size_t(ctx) * kv_row);
+        l.bank.idx = a.allocate<uint8_t>(size_t(ctx) * idx_cell);
     };
     auto attention_of = [&](Layer& l, std::string u) {
         l.qkv = joined_mat(H, {{u + "wq", 4096}, {u + "wk", 256}, {u + "wv", 256}});

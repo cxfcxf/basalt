@@ -14,7 +14,8 @@ constexpr int gdp_width = 3072 + 9216 + 4608;          // the recurrent mixer's 
 constexpr int gdp_row = gdp_width + 1536 + 24 + 72;    // and its output gate, decay and beta
 constexpr int state_width = 24 * 128 * 64;
 constexpr int mqa_row = 4096 + 256 + 256;
-constexpr int kv_row = 512, idx_row = 128;             // BF16 values an attention cell holds: k and v, and the index key
+// An attention cell in E4M3 codes: k and v in one array, the index key and the E8M0 scales of k, v and itself in another.
+constexpr int kv_row = 512, idx_row = 128, idx_cell = idx_row + 8;
 constexpr int kWindow = 8;                             // the rows of a decode window
 constexpr int kSelect = 2048;                          // the cells a sparse attention row reads
 
@@ -87,7 +88,7 @@ void commit(const Commit&, int kept, cudaStream_t);
 /// Multi-query attention over the cells of the rows before and each row itself, which it appends at pos. Rows with more
 /// than kSelect cells read the ones the index scores highest.
 struct Bank {
-    B *kv, *idx;
+    uint8_t *kv, *idx;
 };
 void append(Bank, const float* k, const float* v, int ldk, const float* idx, int pos, int T, cudaStream_t);
 void score_cells(Bank, const float* iq, const float* iw, int ldw, float* score, int ld, int pos, int T, cudaStream_t);

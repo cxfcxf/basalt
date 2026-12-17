@@ -423,27 +423,57 @@ __global__ void head_norm(const B* w, float* x) {
     float& z = x[size_t(blockIdx.y) * 1536 + i];
     z = z * rsqrtf(reduce(z * z) / 64 + 1.e-5f) * f(w[i]);
 }
+// The largest of a block's 256 values, on every thread.
+__device__ float largest(float v) {
+    __shared__ float buf[256];
+    const int t = threadIdx.x;
+    buf[t] = v;
+    __syncthreads();
+    for (int b = 128; b; b /= 2) {
+        if (t < b)
+            buf[t] = fmaxf(buf[t], buf[t + b]);
+        __syncthreads();
+    }
+    v = buf[0];
+    __syncthreads();
+    return v;
+}
 __global__ void append_rows(Bank m, const float* k, const float* v, int ldk, const float* idx, int pos) {
     const int i = threadIdx.x;
     const size_t t = blockIdx.x;
-    auto kv = m.kv + (pos + t) * kv_row;
-    kv[i] = bf(k[t * ldk + i]);
-    kv[256 + i] = bf(v[t * ldk + i]);
-    if (i < idx_row)
-        m.idx[(pos + t) * idx_row + i] = bf(idx[t * idx_row + i]);
+    auto kv = m.kv + (pos + t) * kv_row, cell = m.idx + (pos + t) * idx_cell;
+    // the scale puts the largest value in [2^7, 2^8)
+    auto put = [&](const float* from, int n, uint8_t* to, uint8_t* scale) {
+        const float x = i < n ? from[i] : 0.f;
+        const unsigned e = max(__float_as_uint(largest(fabsf(x))) >> 23, 8u) - 7;
+        if (i < n)
+            to[i] = __nv_cvt_float_to_fp8(x * __uint_as_float((254 - e) << 23), __NV_SATFINITE, __NV_E4M3);
+        if (!i)
+            *scale = uint8_t(e);
+    };
+    put(k + t * ldk, 256, kv, cell + idx_row);
+    put(v + t * ldk, 256, kv + 256, cell + idx_row + 1);
+    put(idx + t * idx_row, idx_row, cell, cell + idx_row + 2);
+}
+// Eight of a cell's values, as BF16 pairs.
+__device__ __forceinline__ uint4 cell8(uint2 c, float s) {
+    const float2 a = fp8x2(c.x & 0xffff), b = fp8x2(c.x >> 16), d = fp8x2(c.y & 0xffff), e = fp8x2(c.y >> 16);
+    return {bfloat2_of(a.x * s, a.y * s), bfloat2_of(b.x * s, b.y * s), bfloat2_of(d.x * s, d.y * s),
+            bfloat2_of(e.x * s, e.y * s)};
 }
 // The index's score of every cell for T rows: 16 cells a warp, the four heads of two rows as a product's columns.
-__global__ void score_index(const B* idx, const float* iq, const float* iw, int ldw, float* score, int ld, int n,
+__global__ void score_index(const uint8_t* idx, const float* iq, const float* iw, int ldw, float* score, int ld, int n,
                             int T) {
     const int i0 = blockIdx.x * 64 + threadIdx.x / 32 * 16, lane = threadIdx.x % 32, r = lane >> 2, t = lane & 3;
     if (i0 >= n)
         return;
-    auto ka = reinterpret_cast<const uint4*>(idx + size_t(min(i0 + r, n - 1)) * idx_row) + t;
-    auto kb = reinterpret_cast<const uint4*>(idx + size_t(min(i0 + r + 8, n - 1)) * idx_row) + t;
+    const auto ca = idx + size_t(min(i0 + r, n - 1)) * idx_cell, cb = idx + size_t(min(i0 + r + 8, n - 1)) * idx_cell;
+    const auto ka = reinterpret_cast<const uint2*>(ca) + t, kb = reinterpret_cast<const uint2*>(cb) + t;
+    const float sa = e8(ca[idx_row + 2]), sb = e8(cb[idx_row + 2]);
     H2 a[8][4];
 #pragma unroll
     for (int b = 0; b < 4; b++) {
-        const uint4 u = ka[b * 4], v = kb[b * 4];
+        const uint4 u = cell8(ka[b * 4], sa), v = cell8(kb[b * 4], sb);
         a[2 * b][0] = u.x, a[2 * b][1] = v.x, a[2 * b][2] = u.y, a[2 * b][3] = v.y;
         a[2 * b + 1][0] = u.z, a[2 * b + 1][1] = v.z, a[2 * b + 1][2] = u.w, a[2 * b + 1][3] = v.w;
     }
@@ -560,12 +590,14 @@ __global__ void score_cells_kernel(Bank m, const float* qs, int ldq, const int* 
         if (i0 >= n)
             return;
         const int ia = min(i0 + r, n - 1), ib = min(i0 + r + 8, n - 1);
-        auto ka = reinterpret_cast<const uint4*>(m.kv + size_t(sel ? sel[row * kSelect + ia] : ia) * kv_row) + t;
-        auto kb = reinterpret_cast<const uint4*>(m.kv + size_t(sel ? sel[row * kSelect + ib] : ib) * kv_row) + t;
+        const size_t ca = sel ? sel[row * kSelect + ia] : ia, cb = sel ? sel[row * kSelect + ib] : ib;
+        auto ka = reinterpret_cast<const uint2*>(m.kv + ca * kv_row) + t;
+        auto kb = reinterpret_cast<const uint2*>(m.kv + cb * kv_row) + t;
+        const float sa = e8(m.idx[ca * idx_cell + idx_row]), sb = e8(m.idx[cb * idx_cell + idx_row]);
         float d[2][4] = {};
 #pragma unroll
         for (int b = 0; b < 8; b++) {
-            const uint4 qa = ka[b * 4], qb = kb[b * 4];
+            const uint4 qa = cell8(ka[b * 4], sa), qb = cell8(kb[b * 4], sb);
             const H2 a0[4] = {qa.x, qb.x, qa.y, qb.y}, a1[4] = {qa.z, qb.z, qa.w, qb.w};
 #pragma unroll
             for (int c = 0; c < 2; c++) {
@@ -628,16 +660,13 @@ __global__ void pool(Bank m, const int* sel, const float* scores, float* y, int 
         // 32 cells of 256 values: a thread brings 32 of them
         const int at = i0 + t / 8;
         if (at < n) {
-            auto v = m.kv + size_t(sel ? sel[row * kSelect + at] : at) * kv_row + 256 + (t % 8) * 32;
+            const size_t cell = sel ? sel[row * kSelect + at] : at;
+            const auto v = reinterpret_cast<const uint16_t*>(m.kv + cell * kv_row + 256 + (t % 8) * 32);
+            const float s = e8(m.idx[cell * idx_cell + idx_row + 1]);
 #pragma unroll
-            for (int j = 0; j < 4; j++) {
-                const uint4 q = reinterpret_cast<const uint4*>(v)[j];
-                uint4 h;
-                h.x = half2_of(f(q.x), f(q.x >> 16));
-                h.y = half2_of(f(q.y), f(q.y >> 16));
-                h.z = half2_of(f(q.z), f(q.z >> 16));
-                h.w = half2_of(f(q.w), f(q.w >> 16));
-                reinterpret_cast<uint4*>(&tile[t / 8][(t % 8) * 32])[j] = h;
+            for (int j = 0; j < 16; j++) {
+                const float2 u = fp8x2(v[j]);
+                reinterpret_cast<H2*>(&tile[t / 8][(t % 8) * 32])[j] = half2_of(u.x * s, u.y * s);
             }
         }
         __syncthreads();

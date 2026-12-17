@@ -202,7 +202,7 @@ public:
         return {};
     }
     size_t cells_bytes(int64_t positions) const override {
-        return size_t(std::max<int64_t>(positions, 0)) * banks() * (kv_row + idx_row) * sizeof(B);
+        return size_t(std::max<int64_t>(positions, 0)) * banks() * (kv_row + idx_cell);
     }
     Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override {
         return run([&]() -> Result {
@@ -217,11 +217,11 @@ public:
                 c.heads = 1;
                 c.head_dim = kv_row / 2;
                 c.idx_dim = idx_row;
-                c.k.resize_for_overwrite(size_t(positions) * kv_row * sizeof(B));
-                c.v.resize_for_overwrite(size_t(positions) * idx_row * sizeof(B));
-                const auto down = [](const B* from, core::ConversationBuffer& to) {
+                c.k.resize_for_overwrite(size_t(positions) * kv_row);
+                c.v.resize_for_overwrite(size_t(positions) * idx_cell);
+                const auto down = [](const uint8_t* from, core::ConversationBuffer& to) {
                     return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
-                        return core::device_copy(p, reinterpret_cast<const uint8_t*>(from) + at, n, cudaMemcpyDeviceToHost) ==
+                        return core::device_copy(p, from + at, n, cudaMemcpyDeviceToHost) ==
                                cudaSuccess;
                     });
                 };
@@ -244,12 +244,12 @@ public:
             check(cudaStreamSynchronize(e_.s));
             for (size_t l = 0; l < banks(); l++) {
                 const auto& c = kv[l];
-                if (c.page_size != 1 || c.cells != positions || c.k.size() != size_t(positions) * kv_row * sizeof(B) ||
-                    c.v.size() != size_t(positions) * idx_row * sizeof(B))
+                if (c.page_size != 1 || c.cells != positions || c.k.size() != size_t(positions) * kv_row ||
+                    c.v.size() != size_t(positions) * idx_cell)
                     return {Status::Error, "a parked conversation has other caches"};
-                const auto up = [](B* to, const core::ConversationBuffer& from) {
+                const auto up = [](uint8_t* to, const core::ConversationBuffer& from) {
                     return from.visit(0, from.size(), [&](const uint8_t* p, size_t n, size_t at) {
-                        return core::device_copy(reinterpret_cast<uint8_t*>(to) + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
+                        return core::device_copy(to + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
                     });
                 };
                 if (!up(bank(l).kv, c.k) || !up(bank(l).idx, c.v))
