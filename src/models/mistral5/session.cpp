@@ -1,0 +1,334 @@
+// src/models/mistral5/session.cpp - Nano's one conversation: prompts, decode windows, drafts and what a checkpoint keeps.
+#include "engine.hpp"
+#include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/device_copy.hpp"
+#include "basalt/core/head_draws.hpp"
+#include "basalt/kernels/logprobs.hpp"
+#include <algorithm>
+#include <cstring>
+#include <stdexcept>
+
+namespace basalt::models::mistral5 {
+namespace {
+using namespace model;
+
+// The trunk runs a window without moving the recurrent states; the next call's position says how many of its rows stand,
+// and settle() moves the states on by those.
+class Session final : public ModelSession {
+public:
+    explicit Session(Engine& e) : e_(e) {
+        draws_.init(V, [this](size_t bytes) -> void* {
+            try {
+                return e_.a.take(bytes, 0);
+            } catch (const std::exception&) {
+                return nullptr;
+            }
+        });
+        picks_ = e_.a.allocate<int>(kWindow);
+        draft_pick_ = e_.a.allocate<int>(1);
+        draft_prob_ = e_.a.allocate<float>(1);
+        host_ = e_.a.allocate<int>(2 * kWindow, -1);
+    }
+
+    int prefill_window_rows() const override { return 0; }
+    int max_window() const override { return e_.spec; }
+    int max_verify_window() const override { return kWindow; }
+    bool copy_drafts() const override { return true; }
+    std::pair<int, int> routed_experts() const override { return {E, K}; }
+    ExpertCounts expert_counts() const override { return e_.served; }
+    /// What a window's rows cost follows the routes that end in RAM, not the experts there: a profile leaves it the ones
+    /// that run least, about a fifth of their even share.
+    double off_card_expert_share() const override {
+        const double held = double(e_.placed[2]) / double(e_.placed[0] + e_.placed[1] + e_.placed[2]);
+        return e_.profiled ? 0.2 * held : held;
+    }
+    std::vector<CardExperts> experts_by_card() const override {
+        std::vector<CardExperts> v{{0, e_.placed[0], uint64_t(e_.placed[0]) * expert_bytes}};
+        if (e_.dual)
+            v.push_back({1, e_.placed[1], uint64_t(e_.placed[1]) * expert_bytes});
+        return v;
+    }
+
+    Result prefill_chunk(const PrefillRequest& r) override {
+        return run([&]() -> Result {
+            if (r.n_images)
+                return {Status::Refused, "Nano reads text only"};
+            move_to(r.pos);
+            for (int at = 0; at < r.n_tokens && !(at && r.stop && r.stop());) {
+                const int n = std::min(kChunk, r.n_tokens - at);
+                e_.trunk(r.tokens + at, n, cursor_, true);
+                if (e_.drafts)
+                    e_.feed_cells(e_.hidden, r.tokens + at, n, cursor_);
+                carry(n);
+                at += n;
+                cursor_ += n;
+                fed_ = cursor_;
+                check(cudaStreamSynchronize(e_.s));
+                if (r.progress)
+                    r.progress(at);
+            }
+            return {};
+        });
+    }
+    Result decode_window(const DecodeRequest& r) override {
+        return run([&]() -> Result {
+            const int T = r.n_tokens;
+            if (T < 1 || T > kWindow)
+                return {Status::Error, "a Nano window holds 1 to 8 rows"};
+            move_to(r.pos);
+            e_.trunk(r.tokens, T, cursor_, false);
+            rows_ = T;
+            std::copy(r.tokens, r.tokens + T, window_);
+            e_.project_rows(e_.head, e_.hidden + H, H, e_.logits, V, T);
+            sampling_ = r.sampling ? *r.sampling : kernels::SamplerParams{};
+            if (!r.sampling)
+                sampling_.greedy = true;
+            history_len_ = r.history ? r.history_len : 0;
+            if (history_len_ < 0)
+                return {Status::Error, "invalid history"};
+            if (size_t(history_len_) * kWindow > history_room_) {
+                history_room_ = size_t(history_len_) * kWindow;
+                history_ = e_.a.allocate<int>(history_room_);
+            }
+            if (history_len_)
+                check(cudaMemcpyAsync(history_, r.history, size_t(T) * size_t(history_len_) * 4, cudaMemcpyHostToDevice, e_.s));
+            auto p = sampling_;
+            p.logit_bias = draws_.bias();
+            if (!p.greedy && p.temperature > 0.f &&
+                kernels::sampler_list_len(p.top_k, V) > kernels::kSamplerNarrowMax && !kernels::sampler_wide_reserve(V, e_.s))
+                return {Status::Error, "no memory for the sampler"};
+            kernels::sample_tokens(e_.logits, T, V, history_len_ ? history_ : nullptr, history_len_, p, picks_, e_.s);
+            check(cudaMemcpyAsync(host_, picks_, size_t(T) * 4, cudaMemcpyDeviceToHost, e_.s));
+            if (r.logits)
+                check(cudaMemcpyAsync(r.logits, e_.logits + size_t(T - 1) * V, size_t(V) * 4, cudaMemcpyDeviceToHost, e_.s));
+            check(cudaStreamSynchronize(e_.s));
+            if (r.next_token)
+                *r.next_token = host_[T - 1];
+            if (r.row_tokens)
+                std::copy(host_, host_ + T, r.row_tokens);
+            return {};
+        });
+    }
+
+    Result draft_begin(int32_t anchor, int64_t pos, int n) override {
+        return run([&]() -> Result {
+            if (!e_.drafts)
+                return {Status::NotImplemented, "started without the drafter"};
+            move_to(pos);
+            want_ = int(std::min<int64_t>({n, e_.spec - 1, e_.ctx - pos - 1}));
+            if (want_ <= 0)
+                return {};
+            step(e_.hidden, anchor, cursor_);
+            fed_ = cursor_ + 1;   // later steps run on the drafter's own states: their cells are written again
+            return {};
+        });
+    }
+    Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override {
+        return run([&]() -> Result {
+            n = 0;
+            const int most = std::min(want_, max_n);
+            want_ = 0;
+            while (n < most) {
+                check(cudaStreamSynchronize(e_.s));
+                ids[n] = host_[kWindow];
+                std::memcpy(conf + n, host_ + kWindow + 1, 4);
+                n++;
+                if (n == most || (need && !need(conf, n - 1, most)))
+                    break;
+                step(e_.draft_state, ids[n - 1], cursor_ + n);
+            }
+            return {};
+        });
+    }
+
+    Result set_logit_bias(const float* bias) override {
+        std::string err;
+        if (cudaSetDevice(0) != cudaSuccess || !draws_.set_bias(bias, e_.s, err))
+            return {Status::Error, "Nano bias upload failed " + err};
+        return {};
+    }
+    Result resample_row(int row, const uint32_t* mask, const float* bias, int32_t& token) override {
+        if (row < 0 || row >= rows_)
+            return {Status::Error, "invalid sample row"};
+        std::string err;
+        if (cudaSetDevice(0) != cudaSuccess || !draws_.redraw(head_rows(), row, sampling_, mask, bias, true, picks_, &token, err))
+            return {Status::Error, "Nano resample failed " + err};
+        return {};
+    }
+    Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override {
+        return run([&]() -> Result {
+            if (row0 < 0 || n < 1 || row0 + n > rows_)
+                return {Status::Error, "invalid row"};
+            if (!prob_scratch_) {
+                prob_scratch_ = e_.a.allocate<float>(kernels::row_logprobs_scratch_floats(kWindow, V));
+                prob_out_ = e_.a.allocate<float>(size_t(kWindow) * kernels::kLogprobStride);
+                prob_picks_ = e_.a.allocate<int32_t>(kWindow);
+            }
+            if (draws_.logprobs(head_rows(), row0, n, picks, top, prob_scratch_, prob_out_, prob_picks_, out) !=
+                core::HeadDraws::Logprobs::ok)
+                return {Status::Error, "Nano log probabilities failed"};
+            return {};
+        });
+    }
+    Result copy_logits(int row, float* out) override {
+        return run([&]() -> Result {
+            if (row < 0 || row >= rows_)
+                return {Status::Error, "invalid row"};
+            check(cudaMemcpy(out, e_.logits + size_t(row) * V, size_t(V) * 4, cudaMemcpyDeviceToHost));
+            return {};
+        });
+    }
+
+    size_t running_bytes() const override {
+        return (size_t(kRecurrent) * (state_width + 3 * size_t(gdp_row)) + H) * sizeof(float);
+    }
+    Result running_state(int64_t pos, bool save, core::RunningState& rs) override {
+        return run([&]() -> Result {
+            if (save)
+                move_to(pos);
+            rs.stream = e_.s;
+            rs.regions.clear();
+            rs.regions.push_back({e_.states, size_t(kRecurrent) * state_width * sizeof(float)});
+            for (int l = 0; l < kRecurrent; l++)
+                rs.regions.push_back({e_.win_rows + size_t(l) * (3 + kWindow) * gdp_row, 3 * size_t(gdp_row) * sizeof(float)});
+            rs.regions.push_back({e_.hidden, H * sizeof(float)});
+            return {};
+        });
+    }
+    Result running_restored(int64_t pos, const uint8_t*) override {
+        rows_ = 0;
+        want_ = 0;
+        cursor_ = fed_ = int(pos);
+        return {};
+    }
+    size_t cells_bytes(int64_t positions) const override {
+        return size_t(std::max<int64_t>(positions, 0)) * banks() * (kv_row + idx_row) * sizeof(B);
+    }
+    Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override {
+        return run([&]() -> Result {
+            if (positions < 0 || positions > e_.ctx)
+                return {Status::Error, "positions past the context"};
+            check(cudaStreamSynchronize(e_.s));
+            kv.clear();
+            for (size_t l = 0; positions && l < banks(); l++) {
+                core::ConversationKv c;
+                c.page_size = 1;
+                c.cells = positions;
+                c.heads = 1;
+                c.head_dim = kv_row / 2;
+                c.idx_dim = idx_row;
+                c.k.resize_for_overwrite(size_t(positions) * kv_row * sizeof(B));
+                c.v.resize_for_overwrite(size_t(positions) * idx_row * sizeof(B));
+                const auto down = [](const B* from, core::ConversationBuffer& to) {
+                    return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
+                        return core::device_copy(p, reinterpret_cast<const uint8_t*>(from) + at, n, cudaMemcpyDeviceToHost) ==
+                               cudaSuccess;
+                    });
+                };
+                if (!down(bank(l).kv, c.k) || !down(bank(l).idx, c.v))
+                    return {Status::Error, "reading an attention cache back failed"};
+                kv.push_back(std::move(c));
+            }
+            return {};
+        });
+    }
+    Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override {
+        return run([&]() -> Result {
+            if (positions < 0 || positions > e_.ctx)
+                return {Status::Error, "positions past the context"};
+            rows_ = 0;
+            if (positions == 0)
+                return {};
+            if (kv.size() != banks())
+                return {Status::Error, "a parked conversation has other caches"};
+            check(cudaStreamSynchronize(e_.s));
+            for (size_t l = 0; l < banks(); l++) {
+                const auto& c = kv[l];
+                if (c.page_size != 1 || c.cells != positions || c.k.size() != size_t(positions) * kv_row * sizeof(B) ||
+                    c.v.size() != size_t(positions) * idx_row * sizeof(B))
+                    return {Status::Error, "a parked conversation has other caches"};
+                const auto up = [](B* to, const core::ConversationBuffer& from) {
+                    return from.visit(0, from.size(), [&](const uint8_t* p, size_t n, size_t at) {
+                        return core::device_copy(reinterpret_cast<uint8_t*>(to) + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
+                    });
+                };
+                if (!up(bank(l).kv, c.k) || !up(bank(l).idx, c.v))
+                    return {Status::Error, "writing an attention cache back failed"};
+            }
+            return {};
+        });
+    }
+
+private:
+    template <class F> Result run(F&& f) {
+        try {
+            check(cudaSetDevice(0));
+            return f();
+        } catch (const std::exception& e) {
+            return {Status::Error, std::string("mistral5: ") + e.what()};
+        }
+    }
+    size_t banks() const { return kAttention + (e_.drafts ? 1 : 0); }
+    Bank& bank(size_t l) const {
+        if (l == kAttention)
+            return e_.mtp.layer.bank;
+        for (auto& x : e_.layers)
+            if (!x.recurrent && size_t(x.index) == l)
+                return x.bank;
+        throw std::runtime_error("no such cache");
+    }
+    core::HeadRows head_rows() const {
+        return {e_.logits, e_.s, history_len_ ? history_ : nullptr, history_len_};
+    }
+    /// hidden[0] becomes the output of the n-th row after it.
+    void carry(int n) {
+        check(cudaMemcpyAsync(e_.hidden, e_.hidden + size_t(n) * H, H * sizeof(float), cudaMemcpyDeviceToDevice, e_.s));
+    }
+    /// The session stands before `pos`: the last window's rows below it are kept, the rest dropped.
+    void move_to(int64_t pos) {
+        want_ = 0;
+        if (pos == 0 && (cursor_ || rows_)) {
+            e_.reset();
+            rows_ = cursor_ = fed_ = 0;
+        }
+        const int64_t kept = pos - cursor_;
+        if (kept < 0 || kept > rows_)
+            throw std::runtime_error("position " + std::to_string(pos) + " does not follow the running state at " +
+                                     std::to_string(cursor_));
+        if (kept > 0) {
+            commit(e_.commit_args, int(kept), e_.s);
+            if (e_.drafts && fed_ < pos)
+                e_.feed_cells(e_.hidden + size_t(fed_ - cursor_) * H, window_ + (fed_ - cursor_), int(pos - fed_), fed_);
+            carry(int(kept));
+            cursor_ = fed_ = int(pos);
+        }
+        if (kept || pos == 0)
+            rows_ = 0;
+    }
+    void step(const float* before, int32_t token, int pos) {
+        e_.draft_step(before, token, pos);
+        if (!kernels::sample_greedy_top_prob(e_.draft_logits, 1, V, nullptr, draft_pick_, draft_prob_, e_.s))
+            throw std::runtime_error("the draft head did not launch");
+        check(cudaMemcpyAsync(host_ + kWindow, draft_pick_, 4, cudaMemcpyDeviceToHost, e_.s));
+        check(cudaMemcpyAsync(host_ + kWindow + 1, draft_prob_, 4, cudaMemcpyDeviceToHost, e_.s));
+    }
+
+    Engine& e_;
+    core::HeadDraws draws_;
+    kernels::SamplerParams sampling_{};
+    int cursor_ = 0;              // tokens the committed states hold
+    int rows_ = 0;                // rows of the last window, from cursor_, not committed
+    int fed_ = 0;                 // drafter cells made from the trunk's own outputs
+    int want_ = 0;                // drafts the running chain may still make
+    int32_t window_[kWindow] = {};
+    int history_len_ = 0;
+    size_t history_room_ = 0;
+    int *history_ = nullptr, *picks_ = nullptr, *draft_pick_ = nullptr, *host_ = nullptr;
+    float *draft_prob_ = nullptr, *prob_scratch_ = nullptr, *prob_out_ = nullptr;
+    int32_t* prob_picks_ = nullptr;
+};
+} // namespace
+std::unique_ptr<ModelSession> make_session(Engine& e) {
+    return std::make_unique<Session>(e);
+}
+} // namespace basalt::models::mistral5

@@ -611,6 +611,10 @@ target_link_libraries(model_qwen35moe INTERFACE model_qwen35)
 endif()
 
 # The composition root links the built models and sees their ids (BASALT_MODEL_<ARCH>) and the registration list.
+if(BASALT_MODEL_MISTRAL5)
+  include(src/models/mistral5/mistral5.cmake)
+endif()
+
 add_library(models STATIC src/models/builtin.cpp src/models/registry_table.cpp)
 target_include_directories(models PRIVATE ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(models PUBLIC engine_session)   # registry_table.cpp registers with the model registry

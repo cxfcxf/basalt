@@ -1,0 +1,809 @@
+// src/models/mistral5/ops.cu - the dense, recurrent and attention kernels of Nano's layers.
+#include "ops.hpp"
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+#include <algorithm>
+#include <stdexcept>
+
+namespace basalt::models::mistral5 {
+namespace {
+__device__ __forceinline__ float f(unsigned w) {
+    return __uint_as_float(w << 16);
+}
+__device__ __forceinline__ B bf(float x) {
+    return __bfloat16_as_ushort(__float2bfloat16_rn(x));
+}
+// Two E4M3 codes (the low bytes of a 16-bit word).
+__device__ __forceinline__ float2 fp8x2(unsigned c) {
+    const __half2 h(__nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(c), __NV_E4M3));
+    return {__low2float(h), __high2float(h)};
+}
+__device__ __forceinline__ float e8(uint8_t s) {
+    return __uint_as_float(unsigned(s) << 23);
+}
+__device__ __forceinline__ float sig(float x) {
+    return 1.f / (1.f + __expf(-x));
+}
+__device__ __forceinline__ float relu2(float x) {
+    const float z = 16 * tanhf(fmaxf(x, 0.f) / 16);
+    return z * z;
+}
+__device__ __forceinline__ float warp(float v) {
+    for (int j = 16; j > 0; j >>= 1)
+        v += __shfl_down_sync(0xffffffff, v, j);
+    return v;
+}
+__device__ float reduce(float v) {
+    __shared__ float buf[32];
+    const int t = threadIdx.x;
+    v = warp(v);
+    if (!(t & 31))
+        buf[t / 32] = v;
+    __syncthreads();
+    if (t < 32)
+        v = warp(t < blockDim.x / 32 ? buf[t] : 0.f);
+    if (!t)
+        buf[0] = v;
+    __syncthreads();
+    v = buf[0];
+    __syncthreads();
+    return v;
+}
+
+using H2 = unsigned;   // two 16-bit floats
+__device__ __forceinline__ H2 half2_of(float a, float b) {
+    const __half2 h = __floats2half2_rn(a, b);
+    return *reinterpret_cast<const unsigned*>(&h);
+}
+__device__ __forceinline__ H2 bfloat2_of(float a, float b) {
+    const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
+    return *reinterpret_cast<const unsigned*>(&h);
+}
+// d += a b on tensor cores: 16 rows, 8 columns, 16 values, FP32 sums. A thread's lane >> 2 is its row (and the one 8
+// below) and its column; the rest of the lane is which of the 16 values it holds, for a and b alike.
+template <bool bf16>
+__device__ __forceinline__ void mma(float (&d)[4], const H2 (&a)[4], H2 b0, H2 b1) {
+    if constexpr (bf16)
+        asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+            : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    else
+        asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+            : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// A window's product: a block takes 16 matrix rows, its warps the blocks of 32 columns in turn, so enough reads are under
+// way for a small matrix too. Always 8 token columns (those past T are zero): a row's result does not depend on T. E4M3 codes run as FP16, each block of 32 columns on its own before its scale.
+constexpr int kProductWarps = 8;
+template <bool fp8>
+__global__ void window_product(const uint8_t* w, const uint8_t* scale, const float* x, int ldx, float* y, int ldy,
+                               int rows, int n, int T, bool act) {
+    __shared__ float part[kProductWarps][32][4];
+    const int row0 = blockIdx.x * 16, lane = threadIdx.x % 32, r = lane >> 2, t = lane & 3, wp = threadIdx.x / 32;
+    const size_t ra = min(row0 + r, rows - 1), rb = min(row0 + r + 8, rows - 1);
+    const size_t line = size_t(n) * (fp8 ? 1 : 2);
+    const uint8_t *wa = w + ra * line, *wb = w + rb * line;
+    const float* in = r < T ? x + size_t(r) * ldx + 8 * t : nullptr;
+    float acc[4] = {0, 0, 0, 0};
+    for (int b = wp; b < n / 32; b += kProductWarps) {
+        H2 a[2][4], v[4] = {0, 0, 0, 0};
+        if (in) {
+            auto p = reinterpret_cast<const float4*>(in + b * 32);
+            const float4 u0 = p[0], u1 = p[1];
+            if (fp8)
+                v[0] = half2_of(u0.x, u0.y), v[1] = half2_of(u0.z, u0.w), v[2] = half2_of(u1.x, u1.y), v[3] = half2_of(u1.z, u1.w);
+            else
+                v[0] = bfloat2_of(u0.x, u0.y), v[1] = bfloat2_of(u0.z, u0.w), v[2] = bfloat2_of(u1.x, u1.y), v[3] = bfloat2_of(u1.z, u1.w);
+        }
+        if constexpr (fp8) {
+            const uint2 qa = reinterpret_cast<const uint2*>(wa)[b * 4 + t], qb = reinterpret_cast<const uint2*>(wb)[b * 4 + t];
+            auto wide = [](unsigned c) {
+                const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(c & 0xffff), __NV_E4M3);
+                return *reinterpret_cast<const unsigned*>(&h);
+            };
+            a[0][0] = wide(qa.x), a[0][2] = wide(qa.x >> 16), a[1][0] = wide(qa.y), a[1][2] = wide(qa.y >> 16);
+            a[0][1] = wide(qb.x), a[0][3] = wide(qb.x >> 16), a[1][1] = wide(qb.y), a[1][3] = wide(qb.y >> 16);
+            float d[4] = {0, 0, 0, 0};
+            mma<false>(d, a[0], v[0], v[1]);
+            mma<false>(d, a[1], v[2], v[3]);
+            const float fa = e8(scale[ra * (n / 32) + b]), fb = e8(scale[rb * (n / 32) + b]);
+            acc[0] = fmaf(d[0], fa, acc[0]);
+            acc[1] = fmaf(d[1], fa, acc[1]);
+            acc[2] = fmaf(d[2], fb, acc[2]);
+            acc[3] = fmaf(d[3], fb, acc[3]);
+        } else {
+            const uint4 qa = reinterpret_cast<const uint4*>(wa)[b * 4 + t], qb = reinterpret_cast<const uint4*>(wb)[b * 4 + t];
+            a[0][0] = qa.x, a[0][2] = qa.y, a[1][0] = qa.z, a[1][2] = qa.w;
+            a[0][1] = qb.x, a[0][3] = qb.y, a[1][1] = qb.z, a[1][3] = qb.w;
+            mma<true>(acc, a[0], v[0], v[1]);
+            mma<true>(acc, a[1], v[2], v[3]);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+        part[wp][lane][i] = acc[i];
+    __syncthreads();
+    if (wp)
+        return;
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+#pragma unroll
+        for (int j = 1; j < kProductWarps; j++)
+            acc[i] += part[j][lane][i];
+        const int c = 2 * t + (i & 1), row = row0 + r + (i & 2) * 4;
+        if (c < T && row < rows)
+            y[size_t(c) * ldy + row] = act ? relu2(acc[i]) : acc[i];
+    }
+}
+__global__ void narrow(const float* x, int ldx, B* y, int n) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < n)
+        y[size_t(blockIdx.y) * n + i] = bf(x[size_t(blockIdx.y) * ldx + i]);
+}
+__global__ void widen_fp8(const uint8_t* w, const uint8_t* scale, B* y, size_t n) {
+    const size_t i = (size_t(blockIdx.x) * 256 + threadIdx.x) * 2;
+    if (i >= n)
+        return;
+    const float2 u = fp8x2(reinterpret_cast<const uint16_t*>(w)[i / 2]);
+    const float s = e8(scale[i / 32]);
+    y[i] = bf(u.x * s);
+    y[i + 1] = bf(u.y * s);
+}
+__global__ void activate(float* y, int ld, int n) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < n)
+        y[size_t(blockIdx.y) * ld + i] = relu2(y[size_t(blockIdx.y) * ld + i]);
+}
+__global__ void embeddings(const B* w, float* x, int copies) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    const size_t t = blockIdx.y;
+    for (int j = 0; j < copies; j++)
+        x[(t * copies + j) * H + i] = f(w[t * H + i]);
+}
+__global__ void mix_norm(Wide m, const float* state, float* x) {
+    const float *s = state + size_t(blockIdx.x) * 3 * H, a = sig(f(m.read[0])), b = sig(f(m.read[1])),
+                c = sig(f(m.read[2]));
+    float v[H / 256], sum = 0;
+#pragma unroll
+    for (int j = 0; j < H / 256; j++) {
+        const int i = j * 256 + threadIdx.x;
+        v[j] = a * s[i] + b * s[H + i] + c * s[2 * H + i];
+        sum += v[j] * v[j];
+    }
+    const float r = rsqrtf(reduce(sum) / H + 1.e-5f);
+#pragma unroll
+    for (int j = 0; j < H / 256; j++) {
+        const int i = j * 256 + threadIdx.x;
+        x[size_t(blockIdx.x) * H + i] = v[j] * r * f(m.norm[i]);
+    }
+}
+__global__ void update(Wide m, float* state, const float* y, const float* z) {
+    const int i = blockIdx.x * 256 + threadIdx.x, j = blockIdx.y;
+    const size_t t = blockIdx.z;
+    const float r = 1.f - 0.1f * sig(-f(m.retain[j]));
+    float& s = state[(t * 3 + j) * H + i];
+    s = r * s + 2.f * sig(f(m.write[j])) * (y[t * H + i] + (z ? z[t * H + i] : 0.f));
+}
+__global__ void normalize(const B* w, const B* b, const float* in, int ldx, float* out, int ldy, int n) {
+    auto x = in + size_t(blockIdx.x) * ldx;
+    auto y = out + size_t(blockIdx.x) * ldy;
+    float mean = 0;
+    if (b) {
+        for (int i = threadIdx.x; i < n; i += 256)
+            mean += x[i];
+        mean = reduce(mean) / n;
+    }
+    float sum = 0;
+    for (int i = threadIdx.x; i < n; i += 256) {
+        const float a = x[i] - mean;
+        sum += a * a;
+    }
+    const float r = rsqrtf(reduce(sum) / n + (b ? 1.e-6f : 1.e-5f));
+    for (int i = threadIdx.x; i < n; i += 256)
+        y[i] = (x[i] - mean) * r * f(w[i]) + (b ? f(b[i]) : 0.f);
+}
+__global__ void add_rows(float* y, const float* a, const float* b, const float* c, size_t n) {
+    const size_t i = size_t(blockIdx.x) * 256 + threadIdx.x;
+    if (i < n)
+        y[i] = a[i] + b[i] + (c ? c[i] : 0.f);
+}
+__global__ void join_norm(const B* w, const float* a, const float* b, const float* c, float* y) {
+    const size_t at = size_t(blockIdx.x) * L;
+    float v[L / 256], sum = 0;
+#pragma unroll
+    for (int j = 0; j < L / 256; j++) {
+        const size_t i = at + j * 256 + threadIdx.x;
+        v[j] = a[i] + (b ? b[i] : 0.f) + (c ? c[i] : 0.f);
+        sum += v[j] * v[j];
+    }
+    const float r = rsqrtf(reduce(sum) / L + 1.e-5f);
+#pragma unroll
+    for (int j = 0; j < L / 256; j++) {
+        const int i = j * 256 + threadIdx.x;
+        y[at + i] = v[j] * r * f(w[i]);
+    }
+}
+__global__ void select_experts(const float* logits, int ld, const float* bias, float* out, int T) {
+    __shared__ float vals[E];
+    __shared__ int ids[E];
+    __shared__ float won[K];
+    const int t = threadIdx.x;
+    const size_t row = blockIdx.x;
+    auto in = logits + row * ld;
+    auto share = out + size_t(T) * L + row * K;
+    auto id = reinterpret_cast<int*>(out + size_t(T) * (L + K)) + row * K;
+    out[row * L + t] = in[E + t];
+    if (t < L - E)
+        out[row * L + E + t] = in[2 * E + t];
+    const float score = sig(in[t]);
+    float v = score + bias[t];
+    for (int j = 0; j < K; j++) {
+        vals[t] = v;
+        ids[t] = t;
+        __syncthreads();
+        for (int k = E / 2; k; k /= 2) {
+            if (t < k && vals[t + k] > vals[t]) {
+                vals[t] = vals[t + k];
+                ids[t] = ids[t + k];
+            }
+            __syncthreads();
+        }
+        if (ids[0] == t) {
+            won[j] = score;
+            id[j] = t;
+            v = -INFINITY;
+        }
+        __syncthreads();
+    }
+    if (t < K) {
+        float d = 0;
+        for (int j = 0; j < K; j++)
+            d += won[j];
+        share[t] = won[t] * (3.16f / d);
+    }
+}
+__global__ void causal(const B* wq, const B* wk, const B* wv, const float* rows, float* out) {
+    const int group = blockIdx.x, i = group * 128 + threadIdx.x;
+    const B* w = group < 24 ? wq + 4 * i : group < 96 ? wk + 4 * (i - 3072) : wv + 4 * (i - 12288);
+    auto r = rows + size_t(blockIdx.y) * gdp_row + i;
+    float y = r[0] * f(w[0]) + r[gdp_row] * f(w[1]) + r[2 * gdp_row] * f(w[2]) + r[3 * gdp_row] * f(w[3]);
+    y *= sig(y);
+    if (group < 96)
+        y *= rsqrtf(reduce(y * y) + 1.e-6f);
+    out[size_t(blockIdx.y) * gdp_width + i] = y;
+}
+// The recurrence of 16 value dimensions of a head: four lanes own one, each a quarter of its 128 state values, which take
+// a row's decay and three reflections. Each step waits for the one before, so the rows' inputs come into shared memory
+// some rows at a time.
+struct Column {
+    static constexpr int dims = 16, part = 32, held = 8;
+    struct Held {
+        float4 k[4][32];        // the row's q, then its three k
+        float v[3][dims], gate[dims], beta[3], decay;
+    };
+    float a[part];
+    int i, h, at;
+    float rate, bias;
+    __device__ __forceinline__ Column(Gates p, const float* state)
+        : i(blockIdx.x * dims + threadIdx.x / 4), h(i / 64), at(threadIdx.x % 4 * 8), rate(expf(f(p.alog[h]))),
+          bias(f(p.bias[h])) {
+        auto s = reinterpret_cast<const float4*>(state + size_t(i) * 128) + at;
+#pragma unroll
+        for (int j = 0; j < part / 4; j++) {
+            const float4 v = s[j];
+            a[4 * j] = v.x, a[4 * j + 1] = v.y, a[4 * j + 2] = v.z, a[4 * j + 3] = v.w;
+        }
+    }
+    __device__ __forceinline__ void store(float* state) const {
+        auto s = reinterpret_cast<float4*>(state + size_t(i) * 128) + at;
+#pragma unroll
+        for (int j = 0; j < part / 4; j++)
+            s[j] = {a[4 * j], a[4 * j + 1], a[4 * j + 2], a[4 * j + 3]};
+    }
+    // Every load of the rows is under way before the first is used.
+    __device__ __forceinline__ void hold(Held* to, const float* qkv, const float* aux, int rows) const {
+        const int t = threadIdx.x, d0 = i / dims * dims % 64;
+        auto q = reinterpret_cast<const float4*>(t < 32 ? qkv + h * 128 : qkv + 3072 + h * 384 - 128) + t;
+        auto k = reinterpret_cast<const float4*>(qkv + 3072 + h * 384 - 128) + 64 + t;
+        auto v = t < 48 ? qkv + 12288 + 64 * (h * 3 + t / 16) + d0 + t % 16 : nullptr;
+        auto gate = aux + h * 64 + d0 + t - 48;
+        auto rest = t < 3 ? aux + 1536 + 24 + h * 3 + t : t == 3 ? aux + 1536 + h : nullptr;
+        float4 in[held][2];
+        float one[held], two[held];
+#pragma unroll
+        for (int c = 0; c < held; c++)
+            if (c < rows) {
+                const size_t at = size_t(c) * gdp_width, ax = size_t(c) * gdp_row;
+                in[c][0] = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(q) + at)[0];
+                in[c][1] = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(k) + at)[0];
+                one[c] = v ? v[at] : gate[ax];
+                two[c] = rest ? rest[ax] : 0.f;
+            }
+#pragma unroll
+        for (int c = 0; c < held; c++)
+            if (c < rows) {
+                to[c].k[t / 32][t % 32] = in[c][0];
+                to[c].k[2 + t / 32][t % 32] = in[c][1];
+                if (t < 48)
+                    to[c].v[t / 16][t % 16] = one[c];
+                else
+                    to[c].gate[t - 48] = one[c];
+                if (t < 3)
+                    to[c].beta[t] = sig(two[c]);
+                if (t == 3) {
+                    const float g = two[c] + bias;
+                    to[c].decay = expf(-rate * (fmaxf(g, 0.f) + log1pf(expf(-fabsf(g)))));
+                }
+            }
+        __syncthreads();
+    }
+    __device__ __forceinline__ float dot(const float4 (&k)[part / 4]) const {
+        float s[4] = {0, 0, 0, 0};
+#pragma unroll
+        for (int j = 0; j < part / 4; j++) {
+            s[0] = fmaf(k[j].x, a[4 * j], s[0]);
+            s[1] = fmaf(k[j].y, a[4 * j + 1], s[1]);
+            s[2] = fmaf(k[j].z, a[4 * j + 2], s[2]);
+            s[3] = fmaf(k[j].w, a[4 * j + 3], s[3]);
+        }
+        float v = (s[0] + s[1]) + (s[2] + s[3]);
+        v += __shfl_xor_sync(0xffffffff, v, 1);
+        return v + __shfl_xor_sync(0xffffffff, v, 2);
+    }
+    __device__ __forceinline__ void read(const float4* from, float4 (&k)[part / 4]) const {
+#pragma unroll
+        for (int j = 0; j < part / 4; j++)
+            k[j] = from[at + j];
+    }
+    __device__ __forceinline__ void step(const Held& x) {
+#pragma unroll
+        for (int j = 0; j < part; j++)
+            a[j] *= x.decay;
+#pragma unroll
+        for (int r = 0; r < 3; r++) {
+            float4 k[part / 4];
+            read(x.k[1 + r], k);
+            const float v = (x.v[r][i % dims] - dot(k)) * x.beta[r];
+#pragma unroll
+            for (int j = 0; j < part / 4; j++) {
+                a[4 * j] = fmaf(k[j].x, v, a[4 * j]);
+                a[4 * j + 1] = fmaf(k[j].y, v, a[4 * j + 1]);
+                a[4 * j + 2] = fmaf(k[j].z, v, a[4 * j + 2]);
+                a[4 * j + 3] = fmaf(k[j].w, v, a[4 * j + 3]);
+            }
+        }
+    }
+    __device__ __forceinline__ float out(const Held& x) const {
+        float4 q[part / 4];
+        read(x.k[0], q);
+        return dot(q);
+    }
+};
+__global__ void recur_rows(Gates p, float* state, const float* qkv, const float* aux, float* y, bool keep, int T) {
+    __shared__ Column::Held held[Column::held];
+    Column c(p, state);
+    for (int t0 = 0; t0 < T; t0 += Column::held) {
+        const int n = min(Column::held, T - t0);
+        __syncthreads();
+        c.hold(held, qkv + size_t(t0) * gdp_width, aux + size_t(t0) * gdp_row, n);
+        for (int t = 0; t < n; t++) {
+            c.step(held[t]);
+            const float u = c.out(held[t]);
+            if (!c.at) {
+                const float gate = held[t].gate[c.i % Column::dims];
+                y[size_t(t0 + t) * 1536 + c.i] = u * 0.0883883476483f * gate * sig(gate);
+            }
+        }
+    }
+    if (keep)
+        c.store(state);
+}
+__global__ void commit_states(Commit m, int kept) {
+    __shared__ Column::Held held[kWindow];
+    const size_t layer = blockIdx.y;
+    auto state = m.state + layer * state_width;
+    Column c(m.g[layer], state);
+    c.hold(held, m.qkv + layer * kWindow * gdp_width, m.rows + (layer * (3 + kWindow) + 3) * gdp_row + gdp_width, kept);
+    for (int t = 0; t < kept; t++)
+        c.step(held[t]);
+    c.store(state);
+}
+__global__ void commit_rows(float* rows, int kept) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    auto r = rows + size_t(blockIdx.y) * (3 + kWindow) * gdp_row + i;
+    const float a = r[size_t(kept) * gdp_row], b = r[size_t(kept + 1) * gdp_row], c = r[size_t(kept + 2) * gdp_row];
+    r[0] = a;
+    r[gdp_row] = b;
+    r[2 * gdp_row] = c;
+}
+__global__ void head_norm(const B* w, float* x) {
+    const int i = blockIdx.x * 64 + threadIdx.x;
+    float& z = x[size_t(blockIdx.y) * 1536 + i];
+    z = z * rsqrtf(reduce(z * z) / 64 + 1.e-5f) * f(w[i]);
+}
+__global__ void append_rows(Bank m, const float* k, const float* v, int ldk, const float* idx, int pos) {
+    const int i = threadIdx.x;
+    const size_t t = blockIdx.x;
+    auto kv = m.kv + (pos + t) * kv_row;
+    kv[i] = bf(k[t * ldk + i]);
+    kv[256 + i] = bf(v[t * ldk + i]);
+    if (i < idx_row)
+        m.idx[(pos + t) * idx_row + i] = bf(idx[t * idx_row + i]);
+}
+// The index's score of every cell for T rows: 16 cells a warp, the four heads of two rows as a product's columns.
+__global__ void score_index(const B* idx, const float* iq, const float* iw, int ldw, float* score, int ld, int n,
+                            int T) {
+    const int i0 = blockIdx.x * 64 + threadIdx.x / 32 * 16, lane = threadIdx.x % 32, r = lane >> 2, t = lane & 3;
+    if (i0 >= n)
+        return;
+    auto ka = reinterpret_cast<const uint4*>(idx + size_t(min(i0 + r, n - 1)) * idx_row) + t;
+    auto kb = reinterpret_cast<const uint4*>(idx + size_t(min(i0 + r + 8, n - 1)) * idx_row) + t;
+    H2 a[8][4];
+#pragma unroll
+    for (int b = 0; b < 4; b++) {
+        const uint4 u = ka[b * 4], v = kb[b * 4];
+        a[2 * b][0] = u.x, a[2 * b][1] = v.x, a[2 * b][2] = u.y, a[2 * b][3] = v.y;
+        a[2 * b + 1][0] = u.z, a[2 * b + 1][1] = v.z, a[2 * b + 1][2] = u.w, a[2 * b + 1][3] = v.w;
+    }
+    for (int row = 0; row < T; row += 2) {
+        const int mine = row + (r >> 2);
+        float d[4] = {0, 0, 0, 0};
+#pragma unroll
+        for (int b = 0; b < 4; b++) {
+            H2 v[4] = {0, 0, 0, 0};
+            if (mine < T) {
+                auto p = reinterpret_cast<const float4*>(iq + size_t(mine) * 512 + (r & 3) * 128 + b * 32 + t * 8);
+                const float4 u0 = p[0], u1 = p[1];
+                v[0] = bfloat2_of(u0.x, u0.y), v[1] = bfloat2_of(u0.z, u0.w);
+                v[2] = bfloat2_of(u1.x, u1.y), v[3] = bfloat2_of(u1.z, u1.w);
+            }
+            mma<true>(d, a[2 * b], v[0], v[1]);
+            mma<true>(d, a[2 * b + 1], v[2], v[3]);
+        }
+        // a thread has heads 2 (t & 1) and the next of row t >> 1
+        const int to = row + (t >> 1);
+        if (to >= T)
+            continue;
+        const float w0 = iw[size_t(to) * ldw + 2 * (t & 1)], w1 = iw[size_t(to) * ldw + 2 * (t & 1) + 1];
+        float u = fmaxf(d[0], 0.f) * w0 + fmaxf(d[1], 0.f) * w1, v = fmaxf(d[2], 0.f) * w0 + fmaxf(d[3], 0.f) * w1;
+        u += __shfl_xor_sync(0xffffffff, u, 1);
+        v += __shfl_xor_sync(0xffffffff, v, 1);
+        if (t & 1)
+            continue;
+        if (i0 + r < n)
+            score[size_t(to) * ld + i0 + r] = u;
+        if (i0 + r + 8 < n)
+            score[size_t(to) * ld + i0 + r + 8] = v;
+    }
+}
+// The exclusive count of set flags before this thread in the block, and the block's total.
+__device__ int rank_of(bool flag, int& total) {
+    __shared__ int counts[8];
+    const unsigned m = __ballot_sync(0xffffffff, flag);
+    const int lane = threadIdx.x % 32, wp = threadIdx.x / 32;
+    if (!lane)
+        counts[wp] = __popc(m);
+    __syncthreads();
+    int r = __popc(m & ((1u << lane) - 1u));
+    total = 0;
+    for (int j = 0; j < 8; j++) {
+        if (j < wp)
+            r += counts[j];
+        total += counts[j];
+    }
+    __syncthreads();
+    return r;
+}
+// The kSelect highest scores of a row (ties to the earlier cell), by the bytes of their order-preserving keys; the cells
+// come out in order.
+__global__ void select_top(const float* scores, int ld, int* out, int pos) {
+    __shared__ int hist[256];
+    __shared__ int step[2];
+    const int t = threadIdx.x, row = blockIdx.x, n = pos + row + 1;
+    auto score = scores + size_t(row) * ld;
+    auto cells = out + size_t(row) * kSelect;
+    if (n <= kSelect) {
+        for (int i = t; i < kSelect; i += 256)
+            cells[i] = i;
+        return;
+    }
+    auto key = [&](int i) {
+        const unsigned u = __float_as_uint(score[i] + 0.f);
+        return u >> 31 ? ~u : u | 0x80000000u;
+    };
+    unsigned prefix = 0;
+    int need = kSelect;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[t] = 0;
+        __syncthreads();
+        for (int i = t; i < n; i += 256) {
+            const unsigned k = key(i);
+            if (shift == 24 || k >> (shift + 8) == prefix)
+                atomicAdd(&hist[(k >> shift) & 255], 1);
+        }
+        __syncthreads();
+        if (t == 0) {
+            int b = 255, left = need;
+            while (hist[b] < left)
+                left -= hist[b--];
+            step[0] = b;
+            step[1] = left;
+        }
+        __syncthreads();
+        prefix = prefix << 8 | unsigned(step[0]);
+        need = step[1];
+        __syncthreads();
+    }
+    int base = 0;
+    for (int at = 0; at < n; at += 256) {
+        const int i = at + t;
+        const unsigned k = i < n ? key(i) : 0;
+        int total;
+        const bool tied = i < n && k == prefix;
+        const int before = rank_of(tied, total);
+        const bool take = i < n && (k > prefix || (tied && before < need));
+        need -= min(need, total);
+        const int r = rank_of(take, total);
+        if (take)
+            cells[base + r] = i;
+        base += total;
+    }
+}
+// 128 cells of a row against its 16 heads: cells are the product's rows, heads its columns.
+__global__ void score_cells_kernel(Bank m, const float* qs, int ldq, const int* sel, float* scores, int pos) {
+    const size_t row = blockIdx.x;
+    const int n = min(pos + int(row) + 1, kSelect), lane = threadIdx.x % 32, r = lane >> 2, t = lane & 3;
+    for (int half = 0; half < 2; half++) {
+        const int i0 = blockIdx.y * 128 + threadIdx.x / 32 * 32 + half * 16;
+        if (i0 >= n)
+            return;
+        const int ia = min(i0 + r, n - 1), ib = min(i0 + r + 8, n - 1);
+        auto ka = reinterpret_cast<const uint4*>(m.kv + size_t(sel ? sel[row * kSelect + ia] : ia) * kv_row) + t;
+        auto kb = reinterpret_cast<const uint4*>(m.kv + size_t(sel ? sel[row * kSelect + ib] : ib) * kv_row) + t;
+        float d[2][4] = {};
+#pragma unroll
+        for (int b = 0; b < 8; b++) {
+            const uint4 qa = ka[b * 4], qb = kb[b * 4];
+            const H2 a0[4] = {qa.x, qb.x, qa.y, qb.y}, a1[4] = {qa.z, qb.z, qa.w, qb.w};
+#pragma unroll
+            for (int c = 0; c < 2; c++) {
+                auto p = reinterpret_cast<const float4*>(qs + row * ldq + (c * 8 + r) * 256 + b * 32 + t * 8);
+                const float4 u0 = p[0], u1 = p[1];
+                mma<true>(d[c], a0, bfloat2_of(u0.x, u0.y), bfloat2_of(u0.z, u0.w));
+                mma<true>(d[c], a1, bfloat2_of(u1.x, u1.y), bfloat2_of(u1.z, u1.w));
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < 2; c++)
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const int i = i0 + r + (j & 2) * 4, h = c * 8 + 2 * t + (j & 1);
+                if (i < n)
+                    scores[(row * 16 + h) * kSelect + i] = d[c][j] * (1.f / 16);
+            }
+    }
+}
+// A head's scores become its shares in FP16, over their largest one, at the start of its line; their sum follows them.
+__global__ void shares(float* scores, int pos) {
+    __shared__ float mx[256];
+    const int t = threadIdx.x, n = min(pos + int(blockIdx.y) + 1, kSelect);
+    auto score = scores + (size_t(blockIdx.y) * 16 + blockIdx.x) * kSelect;
+    float v[kSelect / 256], top = -INFINITY;
+#pragma unroll
+    for (int j = 0; j < kSelect / 256; j++) {
+        const int i = j * 256 + t;
+        v[j] = i < n ? score[i] : -INFINITY;
+        top = fmaxf(top, v[j]);
+    }
+    mx[t] = top;
+    __syncthreads();
+    for (int b = 128; b; b /= 2) {
+        if (t < b)
+            mx[t] = fmaxf(mx[t], mx[t + b]);
+        __syncthreads();
+    }
+    const float most = mx[0];
+    float z = 0;
+#pragma unroll
+    for (int j = 0; j < kSelect / 256; j++) {
+        const half h = __float2half_rn(expf(v[j] - most));
+        reinterpret_cast<half*>(score)[j * 256 + t] = h;
+        z += __half2float(h);
+    }
+    z = reduce(z);
+    if (!t)
+        score[kSelect / 2] = z;
+}
+// A row's values by its heads' shares: the value's dimensions are the product's rows, heads its columns, cells the sum.
+__global__ void pool(Bank m, const int* sel, const float* scores, float* y, int pos) {
+    __shared__ __align__(16) half tile[32][256];
+    const size_t row = blockIdx.x;
+    const int t = threadIdx.x, lane = t % 32, r = lane >> 2, u = lane & 3, dim0 = t / 32 * 32;
+    const int n = min(pos + int(row) + 1, kSelect);
+    float d[2][2][4] = {};
+    for (int i0 = 0; i0 < n; i0 += 32) {
+        __syncthreads();
+        // 32 cells of 256 values: a thread brings 32 of them
+        const int at = i0 + t / 8;
+        if (at < n) {
+            auto v = m.kv + size_t(sel ? sel[row * kSelect + at] : at) * kv_row + 256 + (t % 8) * 32;
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const uint4 q = reinterpret_cast<const uint4*>(v)[j];
+                uint4 h;
+                h.x = half2_of(f(q.x), f(q.x >> 16));
+                h.y = half2_of(f(q.y), f(q.y >> 16));
+                h.z = half2_of(f(q.z), f(q.z >> 16));
+                h.w = half2_of(f(q.w), f(q.w >> 16));
+                reinterpret_cast<uint4*>(&tile[t / 8][(t % 8) * 32])[j] = h;
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k0 = 0; k0 < 32; k0 += 16) {
+            if (i0 + k0 >= n)
+                break;
+            const int c0 = k0 + 2 * u, c1 = c0 + 8;
+            H2 b[2][2];
+#pragma unroll
+            for (int c = 0; c < 2; c++) {
+                auto line = reinterpret_cast<const unsigned*>(scores + (row * 16 + c * 8 + r) * kSelect);
+                b[c][0] = line[(i0 + c0) / 2];
+                b[c][1] = line[(i0 + c1) / 2];
+            }
+            // cells past the row's last hold another row's values; their shares are zero, but theirs may not be finite
+            auto pair = [&](int c, int dim) -> H2 {
+                const unsigned lo = i0 + c < n ? __half_as_ushort(tile[c][dim]) : 0u;
+                const unsigned hi = i0 + c + 1 < n ? __half_as_ushort(tile[c + 1][dim]) : 0u;
+                return lo | hi << 16;
+            };
+#pragma unroll
+            for (int j = 0; j < 2; j++) {
+                const int da = dim0 + j * 16 + r, db = da + 8;
+                const H2 a[4] = {pair(c0, da), pair(c0, db), pair(c1, da), pair(c1, db)};
+                mma<false>(d[j][0], a, b[0][0], b[0][1]);
+                mma<false>(d[j][1], a, b[1][0], b[1][1]);
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 2; j++)
+#pragma unroll
+        for (int c = 0; c < 2; c++)
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                const int h = c * 8 + 2 * u + (i & 1), dim = dim0 + j * 16 + r + (i & 2) * 4;
+                y[row * 4096 + h * 256 + dim] = d[j][c][i] / scores[(row * 16 + h) * kSelect + kSelect / 2];
+            }
+}
+__global__ void pack4(const B* head, uint8_t* codes, B* scales) {
+    const size_t block = size_t(blockIdx.x) * 8 + threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const float x = f(head[block * 32 + lane]);
+    float m = fabsf(x);
+    for (int j = 16; j; j >>= 1)
+        m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, j));
+    const float s = f(bf(m / 7.f));
+    const int q = s > 0 ? max(-8, min(7, int(rintf(x / s)))) : 0;
+    const int hi = __shfl_down_sync(0xffffffff, q, 1);
+    if (!(lane & 1))
+        codes[block * 16 + lane / 2] = uint8_t((q & 15) | (hi & 15) << 4);
+    if (!lane)
+        scales[block] = bf(s);
+}
+__global__ void dot4(const uint8_t* codes, const B* scales, const float* x, float* y) {
+    const int row = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    float s = 0;
+    for (int b = lane; b < H / 32; b += 32) {
+        const size_t at = size_t(row) * (H / 32) + b;
+        const uint4 q = reinterpret_cast<const uint4*>(codes)[at];
+        const unsigned a[4] = {q.x, q.y, q.z, q.w};
+        float d = 0;
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            auto p = reinterpret_cast<const float4*>(x + b * 32 + i * 8);
+            const float4 u = p[0], v = p[1];
+            const float z[8] = {u.x, u.y, u.z, u.w, v.x, v.y, v.z, v.w};
+#pragma unroll
+            for (int j = 0; j < 8; j++)
+                d = fmaf(float(int(a[i] << (28 - 4 * j)) >> 28), z[j], d);
+        }
+        s = fmaf(d, f(scales[at]), s);
+    }
+    s = warp(s);
+    if (!lane)
+        y[row] = s;
+}
+} // namespace
+
+void project(const Mat& m, const float* x, int ldx, float* y, int ldy, int T, bool act, const Gemm& g, cudaStream_t s) {
+    if (T <= kWindow) {
+        auto w = static_cast<const uint8_t*>(m.w);
+        if (m.scale)
+            window_product<true><<<(m.rows + 15) / 16, 32 * kProductWarps, 0, s>>>(w, m.scale, x, ldx, y, ldy, m.rows, m.cols, T, act);
+        else
+            window_product<false><<<(m.rows + 15) / 16, 32 * kProductWarps, 0, s>>>(w, nullptr, x, ldx, y, ldy, m.rows, m.cols, T, act);
+        return;
+    }
+    narrow<<<dim3((m.cols + 255) / 256, T), 256, 0, s>>>(x, ldx, g.x, m.cols);
+    const int tile = m.scale ? int(Gemm::weight_values / m.cols) : m.rows;
+    const float one = 1, zero = 0;
+    for (int r = 0; r < m.rows; r += tile) {
+        const Mat part = m.slice(r, std::min(tile, m.rows - r));
+        const void* w = part.w;
+        if (m.scale) {
+            const size_t n = size_t(part.rows) * m.cols;
+            widen_fp8<<<unsigned((n + 511) / 512), 256, 0, s>>>(static_cast<const uint8_t*>(part.w), part.scale, g.w, n);
+            w = g.w;
+        }
+        if (cublasGemmEx(g.blas, CUBLAS_OP_T, CUBLAS_OP_N, part.rows, T, m.cols, &one, w, CUDA_R_16BF, m.cols, g.x,
+                         CUDA_R_16BF, m.cols, &zero, y + r, CUDA_R_32F, ldy, CUBLAS_COMPUTE_32F,
+                         CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("prompt product failed");
+    }
+    if (act)
+        activate<<<dim3((m.rows + 255) / 256, T), 256, 0, s>>>(y, ldy, m.rows);
+}
+void embed_wide(const B* w, float* x, int T, cudaStream_t s) {
+    embeddings<<<dim3(H / 256, T), 256, 0, s>>>(w, x, 3);
+}
+void embed_plain(const B* w, float* x, int T, cudaStream_t s) {
+    embeddings<<<dim3(H / 256, T), 256, 0, s>>>(w, x, 1);
+}
+void read_norm(Wide m, const float* state, float* x, int T, cudaStream_t s) {
+    mix_norm<<<T, 256, 0, s>>>(m, state, x);
+}
+void write(Wide m, float* state, const float* y, const float* z, int T, cudaStream_t s) {
+    update<<<dim3(H / 256, 3, T), 256, 0, s>>>(m, state, y, z);
+}
+void norm(const B* w, const B* b, const float* x, int ldx, float* y, int ldy, int n, int T, cudaStream_t s) {
+    normalize<<<T, 256, 0, s>>>(w, b, x, ldx, y, ldy, n);
+}
+void add(float* y, const float* a, const float* b, const float* c, int n, int T, cudaStream_t s) {
+    const size_t all = size_t(n) * T;
+    add_rows<<<unsigned((all + 255) / 256), 256, 0, s>>>(y, a, b, c, all);
+}
+void route(const float* logits, int ld, const float* bias, float* out, int T, cudaStream_t s) {
+    select_experts<<<T, E, 0, s>>>(logits, ld, bias, out, T);
+}
+void join(const B* w, const float* a, const float* b, const float* c, float* y, int T, cudaStream_t s) {
+    join_norm<<<T, 256, 0, s>>>(w, a, b, c, y);
+}
+void conv(const B* q, const B* k, const B* v, const float* rows, float* out, int T, cudaStream_t s) {
+    causal<<<dim3(gdp_width / 128, T), 128, 0, s>>>(q, k, v, rows, out);
+}
+void recur(Gates p, float* state, const float* qkv, const float* aux, float* y, bool keep, int T, cudaStream_t s) {
+    recur_rows<<<1536 / Column::dims, 4 * Column::dims, 0, s>>>(p, state, qkv, aux, y, keep, T);
+    head_norm<<<dim3(24, T), 64, 0, s>>>(p.norm, y);
+}
+void commit(const Commit& m, int kept, cudaStream_t s) {
+    commit_states<<<dim3(1536 / Column::dims, Commit::layers), 4 * Column::dims, 0, s>>>(m, kept);
+    commit_rows<<<dim3(gdp_width / 256, Commit::layers), 256, 0, s>>>(m.rows, kept);
+}
+void append(Bank m, const float* k, const float* v, int ldk, const float* idx, int pos, int T, cudaStream_t s) {
+    append_rows<<<T, 256, 0, s>>>(m, k, v, ldk, idx, pos);
+}
+void score_cells(Bank m, const float* iq, const float* iw, int ldw, float* score, int ld, int pos, int T,
+                 cudaStream_t s) {
+    const int n = pos + T;
+    score_index<<<(n + 63) / 64, 128, 0, s>>>(m.idx, iq, iw, ldw, score, ld, n, T);
+}
+void select_cells(const float* score, int ld, int* cells, int pos, int T, cudaStream_t s) {
+    select_top<<<T, 256, 0, s>>>(score, ld, cells, pos);
+}
+void attend(Bank m, const float* q, int ldq, const int* cells, float* score, float* y, int pos, int T, cudaStream_t s) {
+    const int n = std::min(pos + T, kSelect);
+    score_cells_kernel<<<dim3(T, (n + 127) / 128), 128, 0, s>>>(m, q, ldq, cells, score, pos);
+    shares<<<dim3(16, T), 256, 0, s>>>(score, pos);
+    pool<<<T, 256, 0, s>>>(m, cells, score, y, pos);
+}
+void head4_pack(const B* head, uint8_t* codes, B* scales, int row0, int rows, cudaStream_t s) {
+    const size_t at = size_t(row0) * (H / 32);
+    pack4<<<unsigned(size_t(rows) * (H / 32) / 8), 256, 0, s>>>(head + at * 32, codes + at * 16, scales + at);
+}
+void head4(const uint8_t* codes, const B* scales, const float* x, float* logits, cudaStream_t s) {
+    dot4<<<V / 4, 128, 0, s>>>(codes, scales, x, logits);
+}
+} // namespace basalt::models::mistral5

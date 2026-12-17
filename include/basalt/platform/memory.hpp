@@ -50,6 +50,10 @@ int interleave_ram(void* p, uint64_t bytes);
 /// Windows).
 void advise_no_hugepages(void* p, uint64_t bytes);
 
+/// Spreads [p, p + bytes), a region not touched yet, over the NUMA nodes in turn, so threads on every node read it at the
+/// machine's bandwidth and not one node's. A node with much less memory than the largest (fewer channels behind it)
+/// takes none. False where there is one node or the OS has no such policy.
+bool interleave_region(void* p, uint64_t bytes);
 /// Whether the huge-page hint is held back from (all or part of) a region that is about to be filled (the defrag
 /// policy would stall the fill): what is not hinted fills on base pages, and `collapse_hugepages` gives it its huge
 /// pages afterwards.

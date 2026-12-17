@@ -1,0 +1,143 @@
+// src/models/mistral5/engine.hpp - Nano loaded on one card, with an optional second card and the CPU for its experts.
+#pragma once
+#include "cpu_experts.hpp"
+#include "ops.hpp"
+#include "basalt/model/adapter.hpp"
+#include <array>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace basalt::models::mistral5 {
+constexpr int kLayers = 40, kRecurrent = 32, kAttention = 8, kRouted = 28;   // the trunk's blocks
+constexpr int kExpertLayers = kRouted + 1;                                  // and the drafter's
+constexpr int kChunk = 4096;                                                // prompt rows read at once
+void check(cudaError_t);
+model::ModelDesc description();
+
+/// What finish_flags() keeps for the load: where the routing counts of a run go (--expert-profile-save).
+struct Options {
+    std::string profile_save;
+};
+Options& options();
+
+struct Arena {
+    std::vector<std::pair<int, void*>> list;
+    template <class T> T* allocate(size_t n, int device = 0) { return static_cast<T*>(take(n * sizeof(T), device)); }
+    void* take(size_t bytes, int device);   // device -1: pinned host memory
+    uint8_t* take_region(size_t bytes);     // a large pinned region the CPU reads, spread over the NUMA nodes
+    std::vector<std::pair<void*, uint64_t>> regions;
+    ~Arena();
+};
+
+/// A card's part of the routed experts and the buffers it runs them in.
+struct Card {
+    static constexpr int pairs_max = 2048, staged = 24;
+    int dev = 0;
+    cudaStream_t s = nullptr;       // its experts' stream
+    uint8_t *weights = nullptr, *stage = nullptr;
+    float *x = nullptr, *scale = nullptr, *out = nullptr, *sum = nullptr, *sum_host = nullptr;
+    uint16_t *half = nullptr, *mid = nullptr;
+    uint8_t *plan = nullptr, *plan_host = nullptr;   // groups, pairs and slots of a layer
+    bool ran = false;
+    std::vector<Group> groups;
+    std::vector<Pair> pairs;
+    std::vector<int> slots;
+    void init(int device, int rows, Arena&);
+    ~Card();
+};
+
+struct Layer {
+    Wide att{}, ff{}, sc{};
+    bool recurrent = false;
+    int index = 0;                  // among the recurrent or the attention layers
+    Mat qkv, o, iq, ikw, router, up, w1, w2;
+    const B *cq = nullptr, *ck = nullptr, *cv = nullptr;
+    Gates g{};
+    const B *qn = nullptr, *qb = nullptr, *kn = nullptr, *kb = nullptr;
+    const B *enorm = nullptr, *pre = nullptr;
+    const float* bias = nullptr;
+    int expert = -1, hidden = 0;
+    Bank bank{};
+};
+struct Drafter {
+    Layer layer;
+    Mat joined;
+    const B *norm_e = nullptr, *norm_h = nullptr, *norm_a = nullptr, *norm_f = nullptr, *norm = nullptr;
+    uint8_t* head = nullptr;
+    B* head_scale = nullptr;
+};
+
+struct Engine final : model::LoadedModel {
+    Arena a;
+    Card main, peer;
+    std::unique_ptr<CpuExperts> cpu;
+    bool dual = false, drafts = false, profiled = false;
+    int ctx = 0, spec = 0;
+    model::ModelDesc shape = description();
+    cudaStream_t s = nullptr;       // the layers' stream
+    Gemm gemm;
+    std::array<Layer, kLayers> layers{};
+    Drafter mtp;
+    Wide last{};
+    Mat head;
+    const B* embeddings = nullptr;  // in host memory
+
+    // homes of the experts: the card that holds it (2: RAM) and where
+    struct Home {
+        int8_t tier = 2;
+        const uint8_t* w = nullptr;
+        const uint8_t* ram = nullptr;
+    };
+    std::vector<Home> homes;
+    std::vector<uint64_t> counts;   // routed rows per expert since the start
+    std::array<int, 3> placed{};
+    model::ModelSession::ExpertCounts served;
+
+    // a chunk's rows
+    B *embed_host = nullptr, *embed_dev = nullptr;   // the host rows of the last few calls, for copies still under way
+    int embed_turn = 0;
+    float *residual = nullptr, *x = nullptr, *y = nullptr, *feed = nullptr, *extra = nullptr, *cut = nullptr;
+    float *rows = nullptr, *mixed = nullptr, *routed = nullptr, *joined = nullptr;
+    float *route_out = nullptr, *route_host = nullptr, *cpu_sum = nullptr, *cpu_sum_host = nullptr, *peer_sum = nullptr;
+    float *iqn = nullptr, *iq = nullptr, *ikw = nullptr, *ik = nullptr, *cell_score = nullptr, *key_score = nullptr;
+    int *cells = nullptr, tile = 0;
+    float* hidden = nullptr;        // the trunk's normed output: the row before the window, then the window's
+    float *logits = nullptr, *draft_logits = nullptr, *draft_state = nullptr;
+    // the recurrent layers between windows: committed states, and the last window's rows
+    float *states = nullptr, *win_rows = nullptr, *win_qkv = nullptr;
+    Commit commit_args{};
+    std::vector<CpuGroup> cpu_groups;
+    std::vector<int> order;         // scratch of the routing plan
+    std::array<std::vector<std::pair<int, float>>, E> by_expert;
+
+    ~Engine() override;
+    const model::ModelDesc& desc() const override { return shape; }
+    int64_t context() const override { return ctx; }
+    model::Result plan(const model::LoadRequest&, core::LoadPlan&, std::vector<std::unique_ptr<model::ModelSession>>&) override;
+    model::Result attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>&) override;
+    std::string gpu_report(int card) const override;
+    void prepare(const model::LoadRequest&, core::LoadPlan&);
+    void reset();
+    /// Rows through the trunk at pos. A window (T <= kWindow) leaves the recurrent states as they were, for commit();
+    /// otherwise (`keep`) they move on. hidden + H takes the normed outputs.
+    void trunk(const int32_t* tokens, int T, int pos, bool keep);
+    void project_rows(const Mat& m, const float* in, int ldi, float* out, int ldo, int T, bool act = false) {
+        project(m, in, ldi, out, ldo, T, act, gemm, s);
+    }
+    void embed(const int32_t* tokens, int T);
+    void mix(const Layer&, int T, int pos, bool keep);
+    void attention(const Layer&, int T, int pos);
+    void pick(const Layer&, const float* shortcut, int T);
+    void send(const Layer&, int T);
+    void run_card(Card&, int T);
+    void collect(const Layer&, int T);
+    /// The drafter's cells [pos, pos + T) from the trunk's outputs before each token.
+    void feed_cells(const float* before, const int32_t* tokens, int T, int pos);
+    /// One draft step: the token at `pos` after state `before`; its logits and own state.
+    void draft_step(const float* before, int32_t token, int pos);
+    void save_profile() const;
+};
+std::unique_ptr<model::ModelSession> make_session(Engine&);
+std::unique_ptr<model::LoadedModel> make_engine();
+} // namespace basalt::models::mistral5

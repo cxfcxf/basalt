@@ -526,4 +526,33 @@ uint64_t system_page_size() {
 #endif
 }
 
+bool interleave_region(void* p, uint64_t bytes) {
+#if defined(__linux__) && defined(SYS_mbind)
+    uint64_t total[64] = {}, most = 0;
+    for (int n = 0; n < 64; ++n) {
+        std::ifstream f("/sys/devices/system/node/node" + std::to_string(n) + "/meminfo");
+        std::string word;
+        while (f >> word)
+            if (word == "MemTotal:") {
+                f >> total[n];
+                break;
+            }
+        most = std::max(most, total[n]);
+    }
+    unsigned long nodes = 0;
+    int count = 0;
+    for (int n = 0; n < 64; ++n)
+        if (total[n] > 0 && total[n] >= most / 4 * 3) {
+            nodes |= 1ul << n;
+            ++count;
+        }
+    constexpr int kInterleave = 3;   // MPOL_INTERLEAVE
+    return count > 1 && syscall(SYS_mbind, p, (unsigned long) bytes, kInterleave, &nodes, 65ul, 0u) == 0;
+#else
+    (void) p;
+    (void) bytes;
+    return false;
+#endif
+}
+
 }  // namespace basalt::platform

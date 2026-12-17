@@ -98,6 +98,9 @@ def dialect_for(arch: str | None, template: str | None = None, protocol: str | N
     if arch == "gemma4":
         from serve.models.gemma4 import Gemma4
         return Gemma4()
+    if arch == "mistral5":
+        from serve.models.mistral5 import Mistral5
+        return Mistral5()
     if arch == "ernie55":
         from serve.models.ernie55 import Ernie55
         return Ernie55()
