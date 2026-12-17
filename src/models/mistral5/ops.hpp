@@ -87,13 +87,20 @@ struct Commit {
 void commit(const Commit&, int kept, cudaStream_t);
 /// Multi-query attention over the cells of the rows before and each row itself, which it appends at pos. Rows with more
 /// than kSelect cells read the ones the index scores highest.
+/// The keys and values of the first `resident` cells are in `kv` on the card, the rest in `far` in host memory the card
+/// reads (at the same cell offsets); the index keys and scales are all in `idx`.
 struct Bank {
-    uint8_t *kv, *idx;
+    uint8_t *kv, *idx, *far;
+    int resident;
 };
 void append(Bank, const float* k, const float* v, int ldk, const float* idx, int pos, int T, cudaStream_t);
 void score_cells(Bank, const float* iq, const float* iw, int ldw, float* score, int ld, int pos, int T, cudaStream_t);
 void select_cells(const float* score, int ld, int* cells, int pos, int T, cudaStream_t);
-void attend(Bank, const float* q, int ldq, const int* cells, float* score, float* y, int pos, int T, cudaStream_t);
+/// The keys and values of each row's selected cells, side by side: row t's j-th at near + (t * kSelect + j) * kv_row.
+void gather(Bank, const int* cells, uint8_t* near, int pos, int T, cudaStream_t);
+/// With `near`, a row reads its selected cells' keys and values from gather()'s copy.
+void attend(Bank, const float* q, int ldq, const int* cells, float* score, float* y, int pos, int T, cudaStream_t,
+            const uint8_t* near = nullptr);
 /// The head in 4 bits (per 32 columns one BF16 scale), for drafts only.
 void head4_pack(const B* head, uint8_t* codes, B* scales, int row0, int rows, cudaStream_t);
 void head4(const uint8_t* codes, const B* scales, const float* x, float* logits, cudaStream_t);

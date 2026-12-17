@@ -24,7 +24,7 @@ Options& options();
 struct Arena {
     std::vector<std::pair<int, void*>> list;
     template <class T> T* allocate(size_t n, int device = 0) { return static_cast<T*>(take(n * sizeof(T), device)); }
-    void* take(size_t bytes, int device);   // device -1: pinned host memory
+    void* take(size_t bytes, int device);   // device -1: pinned host memory, which the cards read too
     uint8_t* take_region(size_t bytes);     // a large pinned region the CPU reads, spread over the NUMA nodes
     std::vector<std::pair<void*, uint64_t>> regions;
     ~Arena();
@@ -58,7 +58,6 @@ struct Layer {
     const B *enorm = nullptr, *pre = nullptr;
     const float* bias = nullptr;
     int expert = -1, hidden = 0;
-    Bank bank{};
 };
 struct Drafter {
     Layer layer;
@@ -68,12 +67,26 @@ struct Drafter {
     B* head_scale = nullptr;
 };
 
+/// A conversation's own state: the recurrent layers', its attention cells (the index keys on the main card, the keys and
+/// values in host memory the card reads), its last rows and logits and its drafter's. The rest of a call is the engine's.
+struct Slot {
+    float *states = nullptr, *win_rows = nullptr, *win_qkv = nullptr;
+    float* hidden = nullptr;        // the trunk's normed output: the row before the window, then the window's
+    float *logits = nullptr, *draft_state = nullptr, *draft_logits = nullptr;
+    std::array<Bank, kAttention + 1> banks{};   // the trunk's attention layers, then the drafter's
+    Commit commit{};
+};
+
 struct Engine final : model::LoadedModel {
     Arena a;
     Card main, peer;
     std::unique_ptr<CpuExperts> cpu;
     bool dual = false, drafts = false, profiled = false;
-    int ctx = 0, spec = 0;
+    std::vector<Slot> slots;
+    Slot* at = nullptr;             // the slot the calls run for
+    uint8_t* kv_stage = nullptr;    // a prompt chunk's keys and values of one layer, on the card
+    uint8_t* kv_near = nullptr;     // a window's rows' selected keys and values, on the card
+    int ctx = 0, spec = 0, resident = 0;   // resident: the cells of a layer whose keys and values stay on the card
     model::ModelDesc shape = description();
     cudaStream_t s = nullptr;       // the layers' stream
     Gemm gemm;
@@ -100,13 +113,9 @@ struct Engine final : model::LoadedModel {
     float *residual = nullptr, *x = nullptr, *y = nullptr, *feed = nullptr, *extra = nullptr, *cut = nullptr;
     float *rows = nullptr, *mixed = nullptr, *routed = nullptr, *joined = nullptr;
     float *route_out = nullptr, *route_host = nullptr, *cpu_sum = nullptr, *cpu_sum_host = nullptr, *peer_sum = nullptr;
-    float *iqn = nullptr, *iq = nullptr, *ikw = nullptr, *ik = nullptr, *cell_score = nullptr, *key_score = nullptr;
+    float *hidden = nullptr;        // a chunk's output rows, after the row before it
+    float *iq = nullptr, *ikw = nullptr, *ik = nullptr, *cell_score = nullptr, *key_score = nullptr;
     int *cells = nullptr, tile = 0;
-    float* hidden = nullptr;        // the trunk's normed output: the row before the window, then the window's
-    float *logits = nullptr, *draft_logits = nullptr, *draft_state = nullptr;
-    // the recurrent layers between windows: committed states, and the last window's rows
-    float *states = nullptr, *win_rows = nullptr, *win_qkv = nullptr;
-    Commit commit_args{};
     std::vector<CpuGroup> cpu_groups;
     std::vector<int> order;         // scratch of the routing plan
     std::array<std::vector<std::pair<int, float>>, E> by_expert;
@@ -118,10 +127,12 @@ struct Engine final : model::LoadedModel {
     model::Result attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>&) override;
     std::string gpu_report(int card) const override;
     void prepare(const model::LoadRequest&, core::LoadPlan&);
+    /// The slot's state as a new conversation's.
     void reset();
+    const Bank& bank(const Layer& l) const { return at->banks[size_t(l.index)]; }
     /// Rows through the trunk at pos. A window (T <= kWindow) leaves the recurrent states as they were, for commit();
-    /// otherwise (`keep`) they move on. hidden + H takes the normed outputs.
-    void trunk(const int32_t* tokens, int T, int pos, bool keep);
+    /// otherwise (`keep`) they move on. out + H takes the normed outputs.
+    void trunk(const int32_t* tokens, int T, int pos, bool keep, float* out);
     void project_rows(const Mat& m, const float* in, int ldi, float* out, int ldo, int T, bool act = false) {
         project(m, in, ldi, out, ldo, T, act, gemm, s);
     }
@@ -138,6 +149,6 @@ struct Engine final : model::LoadedModel {
     void draft_step(const float* before, int32_t token, int pos);
     void save_profile() const;
 };
-std::unique_ptr<model::ModelSession> make_session(Engine&);
+std::unique_ptr<model::ModelSession> make_session(Engine&, Slot&);
 std::unique_ptr<model::LoadedModel> make_engine();
 } // namespace basalt::models::mistral5

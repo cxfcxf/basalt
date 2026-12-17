@@ -441,7 +441,8 @@ __device__ float largest(float v) {
 __global__ void append_rows(Bank m, const float* k, const float* v, int ldk, const float* idx, int pos) {
     const int i = threadIdx.x;
     const size_t t = blockIdx.x;
-    auto kv = m.kv + (pos + t) * kv_row, cell = m.idx + (pos + t) * idx_cell;
+    const int c = pos + int(t);
+    auto kv = (c < m.resident ? m.kv : m.far) + size_t(c) * kv_row, cell = m.idx + size_t(c) * idx_cell;
     // the scale puts the largest value in [2^7, 2^8)
     auto put = [&](const float* from, int n, uint8_t* to, uint8_t* scale) {
         const float x = i < n ? from[i] : 0.f;
@@ -582,7 +583,8 @@ __global__ void select_top(const float* scores, int ld, int* out, int pos) {
     }
 }
 // 128 cells of a row against its 16 heads: cells are the product's rows, heads its columns.
-__global__ void score_cells_kernel(Bank m, const float* qs, int ldq, const int* sel, float* scores, int pos) {
+__global__ void score_cells_kernel(Bank m, const float* qs, int ldq, const int* sel, float* scores, int pos,
+                                   const uint8_t* near) {
     const size_t row = blockIdx.x;
     const int n = min(pos + int(row) + 1, kSelect), lane = threadIdx.x % 32, r = lane >> 2, t = lane & 3;
     for (int half = 0; half < 2; half++) {
@@ -591,8 +593,8 @@ __global__ void score_cells_kernel(Bank m, const float* qs, int ldq, const int* 
             return;
         const int ia = min(i0 + r, n - 1), ib = min(i0 + r + 8, n - 1);
         const size_t ca = sel ? sel[row * kSelect + ia] : ia, cb = sel ? sel[row * kSelect + ib] : ib;
-        auto ka = reinterpret_cast<const uint2*>(m.kv + ca * kv_row) + t;
-        auto kb = reinterpret_cast<const uint2*>(m.kv + cb * kv_row) + t;
+        auto ka = reinterpret_cast<const uint2*>(near ? near + (row * kSelect + ia) * kv_row : m.kv + ca * kv_row) + t;
+        auto kb = reinterpret_cast<const uint2*>(near ? near + (row * kSelect + ib) * kv_row : m.kv + cb * kv_row) + t;
         const float sa = e8(m.idx[ca * idx_cell + idx_row]), sb = e8(m.idx[cb * idx_cell + idx_row]);
         float d[2][4] = {};
 #pragma unroll
@@ -649,7 +651,7 @@ __global__ void shares(float* scores, int pos) {
         score[kSelect / 2] = z;
 }
 // A row's values by its heads' shares: the value's dimensions are the product's rows, heads its columns, cells the sum.
-__global__ void pool(Bank m, const int* sel, const float* scores, float* y, int pos) {
+__global__ void pool(Bank m, const int* sel, const float* scores, float* y, int pos, const uint8_t* near) {
     __shared__ __align__(16) half tile[32][256];
     const size_t row = blockIdx.x;
     const int t = threadIdx.x, lane = t % 32, r = lane >> 2, u = lane & 3, dim0 = t / 32 * 32;
@@ -661,7 +663,8 @@ __global__ void pool(Bank m, const int* sel, const float* scores, float* y, int 
         const int at = i0 + t / 8;
         if (at < n) {
             const size_t cell = sel ? sel[row * kSelect + at] : at;
-            const auto v = reinterpret_cast<const uint16_t*>(m.kv + cell * kv_row + 256 + (t % 8) * 32);
+            const auto v = reinterpret_cast<const uint16_t*>((near ? near + (row * kSelect + at) * kv_row : m.kv + cell * kv_row) +
+                                                             256 + (t % 8) * 32);
             const float s = e8(m.idx[cell * idx_cell + idx_row + 1]);
 #pragma unroll
             for (int j = 0; j < 16; j++) {
@@ -822,11 +825,25 @@ void score_cells(Bank m, const float* iq, const float* iw, int ldw, float* score
 void select_cells(const float* score, int ld, int* cells, int pos, int T, cudaStream_t s) {
     select_top<<<T, 256, 0, s>>>(score, ld, cells, pos);
 }
-void attend(Bank m, const float* q, int ldq, const int* cells, float* score, float* y, int pos, int T, cudaStream_t s) {
+// A warp a cell: many reads in flight, so cells in host memory come at the link's rate.
+__global__ void gather_cells(Bank m, const int* sel, uint8_t* near, int pos) {
+    const int row = blockIdx.x, j = blockIdx.y * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (j >= min(pos + row + 1, kSelect))
+        return;
+    const size_t at = size_t(row) * kSelect + j;
+    const int c = sel[at];
+    reinterpret_cast<uint4*>(near + at * kv_row)[lane] =
+        reinterpret_cast<const uint4*>((c < m.resident ? m.kv : m.far) + size_t(c) * kv_row)[lane];
+}
+void gather(Bank m, const int* cells, uint8_t* near, int pos, int T, cudaStream_t s) {
+    gather_cells<<<dim3(T, kSelect / 8), 256, 0, s>>>(m, cells, near, pos);
+}
+void attend(Bank m, const float* q, int ldq, const int* cells, float* score, float* y, int pos, int T, cudaStream_t s,
+            const uint8_t* near) {
     const int n = std::min(pos + T, kSelect);
-    score_cells_kernel<<<dim3(T, (n + 127) / 128), 128, 0, s>>>(m, q, ldq, cells, score, pos);
+    score_cells_kernel<<<dim3(T, (n + 127) / 128), 128, 0, s>>>(m, q, ldq, cells, score, pos, near);
     shares<<<dim3(16, T), 256, 0, s>>>(score, pos);
-    pool<<<T, 256, 0, s>>>(m, cells, score, y, pos);
+    pool<<<T, 256, 0, s>>>(m, cells, score, y, pos, near);
 }
 void head4_pack(const B* head, uint8_t* codes, B* scales, int row0, int rows, cudaStream_t s) {
     const size_t at = size_t(row0) * (H / 32);

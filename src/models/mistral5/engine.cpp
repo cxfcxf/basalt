@@ -65,7 +65,7 @@ void* Arena::take(size_t bytes, int device) {
         return nullptr;
     void* p = nullptr;
     if (device < 0)
-        check(cudaHostAlloc(&p, bytes, cudaHostAllocPortable));
+        check(cudaHostAlloc(&p, bytes, cudaHostAllocPortable | cudaHostAllocMapped));
     else {
         on(device);
         check(cudaMalloc(&p, bytes));
@@ -161,9 +161,10 @@ void Engine::prepare(const model::LoadRequest& req, core::LoadPlan& reads) {
     const auto* ts = file.meta().get("tensors");
     if (!ts || dense.empty() || packed.bytes != expert_bytes * E * kExpertLayers)
         throw std::runtime_error("missing or incompatible model sections: convert the checkpoint again");
-    if (req.max_context > shape.context_length || req.spec > kWindow || req.sessions > 1 || req.vision)
-        throw std::runtime_error("runs one text slot, --spec 0 to 8, within the model's context");
+    if (req.max_context > shape.context_length || req.spec > kWindow || req.vision)
+        throw std::runtime_error("runs text, --spec 0 to 8, within the model's context");
     ctx = req.max_context > 0 ? int(req.max_context) : 8192;
+    resident = req.kv_resident > 0 ? int(std::clamp<int64_t>(req.kv_resident, kSelect, ctx)) : ctx;
     spec = std::max(req.spec, 1);
     drafts = req.draft && req.spec > 1;
     dual = req.gpus.cards.size() == 2;
@@ -230,10 +231,6 @@ void Engine::prepare(const model::LoadRequest& req, core::LoadPlan& reads) {
     };
     auto mat = [&](const std::string& name, int n, int cols) { return joined_mat(cols, {{name, n}}); };
 
-    auto cells_of = [&](Layer& l) {
-        l.bank.kv = a.allocate<uint8_t>(size_t(ctx) * kv_row);
-        l.bank.idx = a.allocate<uint8_t>(size_t(ctx) * idx_cell);
-    };
     auto attention_of = [&](Layer& l, std::string u) {
         l.qkv = joined_mat(H, {{u + "wq", 4096}, {u + "wk", 256}, {u + "wv", 256}});
         l.o = mat(u + "wo", H, 4096);
@@ -258,12 +255,7 @@ void Engine::prepare(const model::LoadRequest& req, core::LoadPlan& reads) {
     };
     head = mat("output", V, H);
     last = {vec("wide_residual_readout.read_logit", 3), vec("norm.weight", H), nullptr, nullptr};
-    states = a.allocate<float>(size_t(kRecurrent) * state_width);
-    win_rows = a.allocate<float>(size_t(kRecurrent) * (3 + kWindow) * gdp_row);
-    win_qkv = a.allocate<float>(size_t(kRecurrent) * kWindow * gdp_width);
-    commit_args.state = states;
-    commit_args.rows = win_rows;
-    commit_args.qkv = win_qkv;
+    Commit gates{};
     int g = 0, m = 0, e = 0;
     for (int i = 0; i < kLayers; i++) {
         auto& l = layers[size_t(i)];
@@ -288,11 +280,10 @@ void Engine::prepare(const model::LoadRequest& req, core::LoadPlan& reads) {
             l.ck = vec(u + "k_conv1d.weight", 9216 * 4);
             l.cv = vec(u + "v_conv1d.weight", 4608 * 4);
             l.g = {vec(u + "decay.A_log", 24), vec(u + "decay.dt_bias", 24), vec(u + "o_norm.weight", 1536)};
-            commit_args.g[l.index] = l.g;
+            gates.g[l.index] = l.g;
         } else {
             l.index = m++;
             attention_of(l, u);
-            cells_of(l);
         }
         if (ts->get(p + "gate.weight")) {
             if (e >= kRouted)
@@ -313,8 +304,8 @@ void Engine::prepare(const model::LoadRequest& req, core::LoadPlan& reads) {
     if (drafts) {
         auto& l = mtp.layer;
         const std::string p = "mtp_layers.0.";
+        l.index = kAttention;
         attention_of(l, p + "attention.");
-        cells_of(l);
         experts_of(l, p, kRouted);
         mtp.joined = mat("mtp_linear", H, 2 * H);
         mtp.norm_e = vec("mtp_norm_e.weight", H);
@@ -324,7 +315,6 @@ void Engine::prepare(const model::LoadRequest& req, core::LoadPlan& reads) {
         mtp.norm = vec("mtp_norm.weight", H);
         mtp.head = a.allocate<uint8_t>(size_t(V) * H / 2);
         mtp.head_scale = a.allocate<B>(size_t(V) * H / 32);
-        draft_logits = a.allocate<float>(V);
     }
 
     // Buffers of a chunk
@@ -357,8 +347,33 @@ void Engine::prepare(const model::LoadRequest& req, core::LoadPlan& reads) {
     key_score = a.allocate<float>(size_t(tile) * 16 * kSelect);
     cells = a.allocate<int>(size_t(tile) * kSelect);
     hidden = a.allocate<float>((T + 1) * H);
-    logits = a.allocate<float>(size_t(kWindow) * V);
-    draft_state = a.allocate<float>(H);
+    if (resident < ctx) {
+        kv_stage = a.allocate<uint8_t>(size_t(ctx) * kv_row);
+        kv_near = a.allocate<uint8_t>(size_t(kWindow) * kSelect * kv_row);
+    }
+    slots.resize(size_t(std::max(req.sessions, 1)));
+    for (auto& sl : slots) {
+        sl.states = a.allocate<float>(size_t(kRecurrent) * state_width);
+        sl.win_rows = a.allocate<float>(size_t(kRecurrent) * (3 + kWindow) * gdp_row);
+        sl.win_qkv = a.allocate<float>(size_t(kRecurrent) * kWindow * gdp_width);
+        sl.commit = gates;
+        sl.commit.state = sl.states;
+        sl.commit.rows = sl.win_rows;
+        sl.commit.qkv = sl.win_qkv;
+        sl.hidden = a.allocate<float>((kWindow + 1) * H);
+        sl.logits = a.allocate<float>(size_t(kWindow) * V);
+        for (int b = 0; b < kAttention + (drafts ? 1 : 0); b++) {
+            auto& k = sl.banks[size_t(b)];
+            k.kv = a.allocate<uint8_t>(size_t(resident) * kv_row);
+            k.far = resident < ctx ? a.allocate<uint8_t>(size_t(ctx) * kv_row, -1) : nullptr;
+            k.idx = a.allocate<uint8_t>(size_t(ctx) * idx_cell);
+            k.resident = resident;
+        }
+        if (drafts) {
+            sl.draft_state = a.allocate<float>(H);
+            sl.draft_logits = a.allocate<float>(V);
+        }
+    }
     main.init(0, kChunk, a);
     main.x = route_out;
     if (dual) {
@@ -423,8 +438,11 @@ void Engine::prepare(const model::LoadRequest& req, core::LoadPlan& reads) {
         cpu = std::make_unique<CpuExperts>(n.workers);
     }
     on(0);
-    log::info("basalt mistral5", "experts main=%d peer=%d ram=%d (%zu by profile), context=%d, spec=%d", placed[0],
-              placed[1], placed[2], listed, ctx, drafts ? spec : 0);
+    log::info("basalt mistral5", "experts main=%d peer=%d ram=%d (%zu by profile), context=%d, slots=%zu, spec=%d", placed[0],
+              placed[1], placed[2], listed, ctx, slots.size(), drafts ? spec : 0);
+    if (resident < ctx)
+        log::info("basalt mistral5", "keys and values: the first %d cells of a layer on the card, the rest in host memory",
+                  resident);
 }
 
 model::Result Engine::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
@@ -433,10 +451,14 @@ model::Result Engine::attach(const model::LoadRequest&, std::vector<std::unique_
         if (drafts)
             for (int r = 0; r < V; r += 8192)
                 head4_pack(static_cast<const B*>(head.w), mtp.head, mtp.head_scale, r, 8192, s);
-        reset();
+        for (auto& sl : slots) {
+            at = &sl;
+            reset();
+        }
         check(cudaGetLastError());
         check(cudaStreamSynchronize(s));
-        sessions.push_back(make_session(*this));
+        for (auto& sl : slots)
+            sessions.push_back(make_session(*this, sl));
         return {};
     } catch (const std::exception& e) {
         return {model::Status::Error, e.what()};
@@ -446,9 +468,9 @@ std::string Engine::gpu_report(int card) const {
     return card < 2 ? std::to_string(placed[size_t(card)]) + " experts" : std::string();
 }
 void Engine::reset() {
-    check(cudaMemsetAsync(states, 0, size_t(kRecurrent) * state_width * sizeof(float), s));
-    check(cudaMemsetAsync(win_rows, 0, size_t(kRecurrent) * (3 + kWindow) * gdp_row * sizeof(float), s));
-    check(cudaMemsetAsync(hidden, 0, H * sizeof(float), s));
+    check(cudaMemsetAsync(at->states, 0, size_t(kRecurrent) * state_width * sizeof(float), s));
+    check(cudaMemsetAsync(at->win_rows, 0, size_t(kRecurrent) * (3 + kWindow) * gdp_row * sizeof(float), s));
+    check(cudaMemsetAsync(at->hidden, 0, H * sizeof(float), s));
 }
 
 void Engine::embed(const int32_t* tokens, int T) {
@@ -462,7 +484,18 @@ void Engine::attention(const Layer& l, int T, int pos) {
     project_rows(l.qkv, x, H, rows, mqa_row, T);
     project_rows(l.ikw, x, H, ikw, 132, T);
     norm(l.kn, l.kb, ikw, 132, ik, idx_row, idx_row, T, s);
-    append(l.bank, rows + 4096, rows + 4352, mqa_row, ik, pos, T, s);
+    const Bank& own = bank(l);
+    append(own, rows + 4096, rows + 4352, mqa_row, ik, pos, T, s);
+    // Past the resident cells, a prompt chunk's rows read most of the layer's, which come together on the card at once; a
+    // window's rows gather the cells they select.
+    Bank read = own;
+    const bool spilled = pos + T > own.resident;
+    if (spilled && T > kWindow) {
+        copy(kv_stage, own.kv, size_t(own.resident) * kv_row, cudaMemcpyDeviceToDevice, s);
+        copy(kv_stage + size_t(own.resident) * kv_row, own.far + size_t(own.resident) * kv_row,
+             size_t(pos + T - own.resident) * kv_row, cudaMemcpyHostToDevice, s);
+        read.kv = kv_stage;
+    }
     const bool sparse = pos + T > kSelect;
     if (sparse) {
         norm(l.qn, l.qb, x, H, cut, H, H, T, s);
@@ -472,11 +505,13 @@ void Engine::attention(const Layer& l, int T, int pos) {
         const int n = std::min(tile, T - r), at = pos + r;
         const bool pick = at + n > kSelect;
         if (pick) {
-            score_cells(l.bank, iq + size_t(r) * 512, ikw + size_t(r) * 132 + 128, 132, cell_score, ctx, at, n, s);
+            score_cells(read, iq + size_t(r) * 512, ikw + size_t(r) * 132 + 128, 132, cell_score, ctx, at, n, s);
             select_cells(cell_score, ctx, cells, at, n, s);
+            if (spilled && T <= kWindow)
+                gather(own, cells, kv_near, at, n, s);
         }
-        attend(l.bank, rows + size_t(r) * mqa_row, mqa_row, pick ? cells : nullptr, key_score,
-               mixed + size_t(r) * 4096, at, n, s);
+        attend(read, rows + size_t(r) * mqa_row, mqa_row, pick ? cells : nullptr, key_score,
+               mixed + size_t(r) * 4096, at, n, s, spilled && pick && T <= kWindow ? kv_near : nullptr);
     }
     project_rows(l.o, mixed, 4096, y, H, T);
 }
@@ -485,8 +520,8 @@ void Engine::mix(const Layer& l, int T, int pos, bool keep) {
     if (!l.recurrent)
         attention(l, T, pos);
     else {
-        float* state = states + size_t(l.index) * state_width;
-        float* win = win_rows + size_t(l.index) * (3 + kWindow) * gdp_row;
+        float* state = at->states + size_t(l.index) * state_width;
+        float* win = at->win_rows + size_t(l.index) * (3 + kWindow) * gdp_row;
         if (keep) {
             const size_t before = 3 * size_t(gdp_row) * sizeof(float);
             float* now = rows + 3 * size_t(gdp_row);
@@ -497,7 +532,7 @@ void Engine::mix(const Layer& l, int T, int pos, bool keep) {
             recur(l.g, state, feed, now + gdp_width, mixed, true, T, s);
         } else {
             float* now = win + 3 * size_t(gdp_row);
-            float* qkv = win_qkv + size_t(l.index) * kWindow * gdp_width;
+            float* qkv = at->win_qkv + size_t(l.index) * kWindow * gdp_width;
             project_rows(l.qkv, x, H, now, gdp_row, T);
             conv(l.cq, l.ck, l.cv, win, qkv, T, s);
             recur(l.g, state, qkv, now + gdp_width, mixed, false, T, s);
@@ -670,7 +705,7 @@ void Engine::collect(const Layer& l, int T) {
     project_rows(l.up, joined, L, extra, H, T);
 }
 
-void Engine::trunk(const int32_t* tokens, int T, int pos, bool keep) {
+void Engine::trunk(const int32_t* tokens, int T, int pos, bool keep, float* out) {
     for (int t = 0; t < T; t++)
         if (tokens[t] < 0 || tokens[t] >= V)
             throw std::runtime_error("token out of range");
@@ -695,7 +730,7 @@ void Engine::trunk(const int32_t* tokens, int T, int pos, bool keep) {
             collect(l, T);
         write(l.ff, residual, y, l.expert >= 0 ? extra : nullptr, T, s);
     }
-    read_norm(last, residual, hidden + H, T, s);
+    read_norm(last, residual, out + H, T, s);
     check(cudaGetLastError());
 }
 
@@ -711,7 +746,7 @@ void Engine::feed_cells(const float* before, const int32_t* tokens, int T, int p
     project_rows(l.qkv.slice(4096, 512), x, H, rows, 512, T);
     project_rows(l.ikw.slice(0, 128), x, H, ikw, 128, T);
     norm(l.kn, l.kb, ikw, 128, ik, idx_row, idx_row, T, s);
-    append(l.bank, rows, rows + 256, 512, ik, pos, T, s);
+    append(bank(l), rows, rows + 256, 512, ik, pos, T, s);
 }
 void Engine::draft_step(const float* before, int32_t token, int pos) {
     auto& l = mtp.layer;
@@ -732,8 +767,8 @@ void Engine::draft_step(const float* before, int32_t token, int pos) {
     project_rows(l.w2, feed, I, y, H, 1);
     collect(l, 1);
     add(out, mid, y, extra, H, 1, s);
-    norm(mtp.norm, nullptr, out, H, draft_state, H, H, 1, s);
-    head4(mtp.head, mtp.head_scale, draft_state, draft_logits, s);
+    norm(mtp.norm, nullptr, out, H, at->draft_state, H, H, 1, s);
+    head4(mtp.head, mtp.head_scale, at->draft_state, at->draft_logits, s);
 }
 
 // The run's routing counts as an expert profile: the most used first.

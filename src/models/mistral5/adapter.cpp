@@ -23,7 +23,7 @@ public:
     ModelDesc describe(const GgufFile&) const override { return description(); }
     std::unique_ptr<LoadedModel> make_model() const override { return make_engine(); }
     TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", arch()}; }
-    int max_slots() const override { return 1; }
+    int max_slots() const override { return 8; }
     program::GpuModes gpu_modes() const override { return {2, 0, 0, true}; }
     TokenNames token_names() const override { return {{"</s>"}, "[INST]", "", "", "", ""}; }
     PreTokenizer pretokenizer() const override { return {"mistral5", tekken, true}; }
