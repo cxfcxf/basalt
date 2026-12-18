@@ -30,6 +30,7 @@
 namespace basalt::models::mistral5 {
 
 constexpr int kStage = 4;   // pinned staging slots for a call's tokens and positions
+constexpr int64_t kFarGrain = 32768;   // --kv-resident: far positions page-locked at a time (whole pages of every row size)
 /// The canonical prompt grid with other slots running (prefill_window_rows): a read's chunks end at multiples of it, the
 /// prompt path's widest chunk (PromptPath::kMaxChunk), so a prompt's chunks are the same alone and beside other slots.
 constexpr int kGridRows = 16384;
@@ -102,6 +103,9 @@ struct BatchScratch {
     cudaEvent_t stage_ev[kStage] = {};
     const uint8_t** row_kv = nullptr;     // device [sparse attention layers + the MTP block][kBatchCap]: each row's cache
     const uint8_t** row_kv_h = nullptr;   // pinned [kStage][...]: its staging
+    const uint8_t** row_far = nullptr;    // --kv-resident: device [layers + MTP][kBatchCap] each row's far rows
+    const uint8_t** row_far_h = nullptr;  // pinned [kStage][...]
+    uint8_t* near = nullptr;              // --kv-resident: a window's far picks on the card [rows][top_k][far_rb]
     GdpSeg* gseg = nullptr;               // device [kWindowSegsMax]: the segments' DeltaProduct buffers
     GdpSeg* gseg_h = nullptr;             // pinned [kStage][kWindowSegsMax]
     uint64_t stage_n = 0;
@@ -110,7 +114,8 @@ struct BatchScratch {
     ~BatchScratch();
 };
 /// The shared scratch, the batch window's of `rows` rows for `context` positions (rows 0: none).
-bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, int slots, bool mtp, std::string& err);
+bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, int slots, bool mtp, std::string& err,
+                int64_t far_rb = 0);
 
 class Session final : public model::BatchSession {
 public:
@@ -147,7 +152,16 @@ public:
     size_t running_bytes() const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t* head) override;
-    size_t cells_bytes(int64_t positions) const override { return (size_t) positions * (size_t) cs_; }
+    size_t cells_bytes(int64_t positions) const override {
+        size_t n = (size_t) positions * (size_t) cs_;
+        if (resident_) {   // and the key/value rows, on the card and in RAM
+            const int64_t near = std::min(positions, resident_), far = positions - near;
+            n += (size_t) near * (size_t) kcs_;
+            for (const SdsaCache& c : caches_) n += (size_t) far * kv_row_bytes(c.fmt);
+            if (mtp_cache_.far) n += (size_t) far * kv_row_bytes(mtp_cache_.fmt);
+        }
+        return n;
+    }
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     int batch_rows() const override { return m_.batch_rows(); }
@@ -257,6 +271,25 @@ private:
     uint8_t* cells_ = nullptr;                // the cells' range: position p's at cells_ + p * cs_
     std::vector<SdsaCache> caches_;           // [sparse attention layer]
     SdsaCache mtp_cache_;
+    // --kv-resident: the key/value rows of the first resident_ positions in their own range of the pool (kv_cells_, stride
+    // kcs_), the rest in a reserved range of RAM, each cache's rows packed (far_map_), page-locked as the conversation grows
+    // (far_reg_ positions so far)
+    int64_t resident_ = 0;
+    int64_t kcs_ = 0;
+    uint8_t* kv_cells_ = nullptr;
+    uint8_t* far_map_ = nullptr;
+    size_t far_map_bytes_ = 0;
+    int64_t far_span_ = 0;                    // far positions each cache's range holds (a multiple of kFarGrain)
+    int64_t far_reg_ = 0;
+    std::vector<std::pair<void*, size_t>> far_regs_;   // the page-locked pieces, in order
+    int64_t read_end_ = 0;                    // the position the read in progress ends at (its far rows' staging)
+    int64_t chunk_end_ = 0;                   // the position the chunk in progress ends at (the keys a chunk row reads)
+    std::vector<SdsaCache*> far_caches() { std::vector<SdsaCache*> v; for (auto& c : caches_) v.push_back(&c); if (mtp_cache_.far) v.push_back(&mtp_cache_); return v; }
+    std::vector<int64_t> far_marks_;                   // the far positions page-locked after each growth: a copy is cut there
+    bool far_grow(int64_t positions, std::string& err);
+    /// The first `rows` far rows of `c` to `to` on the card, a copy for each page-locked piece (one copy cannot cross two).
+    void far_stage(const SdsaCache& c, int64_t rows, uint8_t* to);
+    void far_release();
     // the DeltaProduct states: kept ([layer][heads][V][K]), a window's after its last row, its convolution histories
     // ([layer][conv - 1][conv_cols]); a window's rows' inputs, convolutions and decays ([layer][kRows][...])
     float *gs_ = nullptr, *gs_win_ = nullptr, *gconv_ = nullptr;

@@ -71,7 +71,11 @@ public:
     // --kv: the sparse attention's caches, the release's FP8 rows or int8 rows of the same size
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}}; }
     // --draft-vocab: the MTP head's tokens
-    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
+        if (row.id == model::Flag::elastic_decode) {   // the experts' RAM homes interleaved across the NUMA nodes
+            o.elastic_decode = true;
+            return true;
+        }
         if (row.id != model::Flag::draft_vocab) return false;
         draft_vocab_file() = value.text;
         return true;

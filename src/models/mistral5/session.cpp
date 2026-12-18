@@ -12,6 +12,8 @@
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
+#include <sys/mman.h>
+
 #include <algorithm>
 
 namespace basalt::models::mistral5 {
@@ -61,9 +63,10 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
         w.ex_scr = a(bk::native_expert_scratch_bytes(L, RW * g.n_used));   // a window's
     }
     w.ex_rows = f(P * g.n_latent);
-    // a window's passes are its rows; a prompt slice's as many rows as 64 MiB of scores hold (up to 1,024)
+    // a window's passes are its rows; a prompt slice's as many rows as 256 MiB of scores hold (up to 1,024): enough blocks
+    // to fill the card where a row has hundreds of thousands of keys
     const bool chunk = R > kRows && !batch;
-    w.score_cap = std::max<int64_t>((int64_t) std::min(R, kRows) * context, chunk ? (int64_t) 1 << 24 : 0);
+    w.score_cap = std::max<int64_t>((int64_t) std::min(R, kRows) * context, chunk ? (int64_t) 1 << 26 : 0);
     w.pass = batch ? kRows : (int) std::min<int64_t>(R, std::max<int64_t>(kRows, std::min<int64_t>(1024, w.score_cap / g.top_k)));
     w.scores = f(w.score_cap);
     w.sel = (int32_t*) a((size_t) (batch ? R : w.pass) * g.top_k * 4);   // a batch window's rows' picks side by side
@@ -74,6 +77,16 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
 
 // A session's per-position cells, side by side in one range of its KV pool (core::PooledKv::add_cells): each sparse
 // attention layer's key/value row and indexer key, then the MTP block's.
+// --kv-resident: a position's indexer keys (every layer's, then the MTP block's) and its key/value rows, apart.
+std::vector<uint64_t> idx_sizes(const Geometry& g, bool mtp) {
+    return std::vector<uint64_t>((size_t) g.sdsa_layers() + (mtp ? 1 : 0), (uint64_t) kIdxRowBytes);
+}
+std::vector<uint64_t> kv_sizes(const Geometry& g, KvFmt kv, bool mtp) {
+    std::vector<uint64_t> per((size_t) g.sdsa_layers(), (uint64_t) kv_row_bytes(kv));
+    if (mtp) per.push_back((uint64_t) kv_row_bytes(KvFmt::Bf16));
+    return per;
+}
+
 std::vector<uint64_t> cell_sizes(const Geometry& g, KvFmt kv, bool mtp) {
     std::vector<uint64_t> per;
     for (int i = 0; i < g.sdsa_layers(); ++i) per.insert(per.end(), {(uint64_t) kv_row_bytes(kv), (uint64_t) kIdxRowBytes});
@@ -170,6 +183,18 @@ uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp) {
     return sum;
 }
 
+uint64_t idx_cell_bytes(const Geometry& g, bool mtp) {
+    uint64_t sum = 0;
+    for (const uint64_t b : idx_sizes(g, mtp)) sum += (b + 15) / 16 * 16;
+    return sum;
+}
+
+uint64_t kv_cell_bytes(const Geometry& g, KvFmt kv, bool mtp) {
+    uint64_t sum = 0;
+    for (const uint64_t b : kv_sizes(g, kv, mtp)) sum += (b + 15) / 16 * 16;
+    return sum;
+}
+
 uint64_t slot_bytes(const Geometry& g, bool mtp) {
     return fixed_bytes(g, mtp) + (64ull << 20);   // and its windows' graphs
 }
@@ -192,7 +217,16 @@ void lay_row_kv(BatchScratch& b, const Geometry& g, A&& a) {
     b.gseg = (GdpSeg*) a((size_t) bk::kWindowSegsMax * sizeof(GdpSeg));
 }
 
-uint64_t batch_bytes(const Geometry& g, int rows, int64_t context) {
+// --kv-resident: the row tables of the far rows, and the card's copy of a window's far picks (every decode window's,
+// one at a time on the sessions' stream: up to the batch window's rows, a session window's kRows at least).
+template <class A>
+void lay_far(BatchScratch& b, const Geometry& g, int rows, int64_t far_rb, A&& a) {
+    if (far_rb <= 0) return;
+    b.row_far = (const uint8_t**) a((size_t) (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*));
+    b.near = (uint8_t*) a((size_t) std::max(kRows, rows) * g.top_k * (size_t) far_rb);
+}
+
+uint64_t batch_bytes(const Geometry& g, int rows, int64_t context, int64_t far_rb) {
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
     const auto count = [&](size_t bytes) -> void* {
@@ -211,6 +245,10 @@ uint64_t batch_bytes(const Geometry& g, int rows, int64_t context) {
         lay_batch_drafts(b, g, rows, count);
         lay_row_kv(b, g, count);
     }
+    {
+        BatchScratch b;
+        lay_far(b, g, rows, far_rb, count);
+    }
     return sum + PromptPath::bytes(g, context) + (rows > 0 ? 256ull << 20 : 0);   // and the batch windows' graphs
 }
 
@@ -222,10 +260,12 @@ BatchScratch::~BatchScratch() {
     if (io_h) cudaFreeHost(io_h);
     if (dr.io_h) cudaFreeHost(dr.io_h);
     if (row_kv_h) cudaFreeHost(row_kv_h);
+    if (row_far_h) cudaFreeHost(row_far_h);
     if (gseg_h) cudaFreeHost(gseg_h);
 }
 
-bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, int slots, bool mtp, std::string& err) {
+bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, int slots, bool mtp, std::string& err,
+                int64_t far_rb) {
     b.shared.set_slots(slots);
     bool ok = true;
     const auto a = [&](size_t n) { return core::device_take(b.bufs, n, ok); };
@@ -238,12 +278,19 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
         if (mtp) lay_batch_drafts(b, g, rows, a);
         lay_row_kv(b, g, a);
     }
+    lay_far(b, g, rows, far_rb, a);
     if (!ok) {
         cudaGetLastError();
         err = "out of device memory for the sessions' shared scratch";
         return false;
     }
     if (rows <= 0) return true;
+    if (far_rb > 0 && cudaHostAlloc((void**) &b.row_far_h, (size_t) kStage * (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*),
+                                    cudaHostAllocDefault) != cudaSuccess) {
+        b.row_far_h = nullptr;
+        err = "cannot pin the batch's far row tables";
+        return false;
+    }
     for (cudaEvent_t& e : b.stage_ev)
         if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
             err = "cannot create an event";
@@ -290,12 +337,14 @@ bool Mistral5Model::shared_init(std::string& err) {
     prompt_ = std::make_unique<PromptPath>(*this);
     if (!prompt_->init(err)) return false;
     batch_ = std::make_unique<BatchScratch>();
-    return batch_init(*batch_, geo(), batch_rows_, ctx_, slots_, mtp_, err);
+    return batch_init(*batch_, geo(), batch_rows_, ctx_, slots_, mtp_, err, far_row_bytes());
 }
 
 Session::~Session() {
     if (stream_) cudaStreamSynchronize(stream_);
     if (backed_ > 0) pk_.trim(0, m_.kv_pool());
+    far_release();
+    if (far_map_) munmap(far_map_, far_map_bytes_);
     for (cudaEvent_t& e : stage_ev_)
         if (e) cudaEventDestroy(e);
     graphs_.clear();
@@ -318,13 +367,46 @@ bool Session::init(std::string& err) {
     // the cells: every cache's of a position side by side in one range of the pool, backed as the conversation grows
     const bool mtp = m_.mtp() != nullptr;
     std::vector<void*> at;
-    cs_ = pk_.add_cells(cell_sizes(g_, m_.kv_fmt(), mtp), m_.context(), at, err);
-    if (cs_ == 0) return false;
-    cells_ = (uint8_t*) *std::min_element(at.begin(), at.end());
     caches_.assign((size_t) g_.sdsa_layers(), SdsaCache{});
-    for (size_t i = 0; i < caches_.size(); ++i)
-        caches_[i] = SdsaCache{(uint8_t*) at[2 * i], (uint8_t*) at[2 * i + 1], m_.kv_fmt(), cs_};
-    if (mtp) mtp_cache_ = SdsaCache{(uint8_t*) at[2 * caches_.size()], (uint8_t*) at[2 * caches_.size() + 1], KvFmt::Bf16, cs_};
+    if (m_.kv_resident() > 0) {
+        // --kv-resident: the indexer keys of every position in the pool (the indexer reads them all), the key/value rows
+        // of the first resident_ positions in a range of their own beside them, the rest in RAM (far_grow)
+        resident_ = m_.kv_resident();
+        int host_ptr = 0;
+        cudaDeviceGetAttribute(&host_ptr, cudaDevAttrCanUseHostPointerForRegisteredMem, m_.device());
+        if (!host_ptr) {
+            err = "--kv-resident: the card cannot read page-locked RAM at its own address";
+            return false;
+        }
+        cs_ = pk_.add_cells(idx_sizes(g_, mtp), m_.context(), at, err);
+        if (cs_ == 0) return false;
+        cells_ = (uint8_t*) *std::min_element(at.begin(), at.end());
+        std::vector<void*> kat;
+        const std::vector<uint64_t> kv = kv_sizes(g_, m_.kv_fmt(), mtp);
+        kcs_ = pk_.add_cells(kv, resident_, kat, err);
+        if (kcs_ == 0) return false;
+        kv_cells_ = (uint8_t*) *std::min_element(kat.begin(), kat.end());
+        far_span_ = (m_.context() - resident_ + kFarGrain - 1) / kFarGrain * kFarGrain;
+        for (const uint64_t b : kv) far_map_bytes_ += (size_t) b * (size_t) far_span_;
+        void* map = mmap(nullptr, far_map_bytes_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (map == MAP_FAILED) {
+            far_map_bytes_ = 0;
+            err = "--kv-resident: cannot reserve " + std::to_string(far_map_bytes_ >> 20) + " MiB of RAM for the far rows";
+            return false;
+        }
+        far_map_ = (uint8_t*) map;
+        uint8_t* p = far_map_;
+        for (size_t i = 0; i < caches_.size(); ++i, p += kv[i - 1] * (size_t) far_span_)
+            caches_[i] = SdsaCache{(uint8_t*) kat[i], (uint8_t*) at[i], m_.kv_fmt(), cs_, p, resident_, kcs_};
+        if (mtp) mtp_cache_ = SdsaCache{(uint8_t*) kat[caches_.size()], (uint8_t*) at[caches_.size()], KvFmt::Bf16, cs_, p, resident_, kcs_};
+    } else {
+        cs_ = pk_.add_cells(cell_sizes(g_, m_.kv_fmt(), mtp), m_.context(), at, err);
+        if (cs_ == 0) return false;
+        cells_ = (uint8_t*) *std::min_element(at.begin(), at.end());
+        for (size_t i = 0; i < caches_.size(); ++i)
+            caches_[i] = SdsaCache{(uint8_t*) at[2 * i], (uint8_t*) at[2 * i + 1], m_.kv_fmt(), cs_};
+        if (mtp) mtp_cache_ = SdsaCache{(uint8_t*) at[2 * caches_.size()], (uint8_t*) at[2 * caches_.size() + 1], KvFmt::Bf16, cs_};
+    }
     // the state: one fixed region, backed with the first position (its pages zeroed; settle(0) clears the states)
     uint8_t* fixed = (uint8_t*) pk_.add_fixed(fixed_bytes(g_, mtp), err);
     if (!fixed) return false;

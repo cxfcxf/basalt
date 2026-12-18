@@ -113,6 +113,10 @@ public:
     const float* readout() const { return readout_; }
     const float* output_norm() const { return output_norm_; }
     KvFmt kv_fmt() const { return kv_; }
+    /// --kv-resident: the positions whose key/value rows stay on the card (0: all of them; else the rest are in
+    /// page-locked RAM), and the widest such row (the MTP block's BF16 one with the drafter).
+    int64_t kv_resident() const { return kv_resident_; }
+    int64_t far_row_bytes() const { return kv_resident_ ? (int64_t) kv_row_bytes(mtp_ ? KvFmt::Bf16 : kv_) : 0; }
     int device() const { return device_; }
     const model::LoadRequest& flags() const { return flags_; }
     int drafts() const { return drafts_; }   ///< the MTP's drafts after an anchor (0: no drafting)
@@ -180,6 +184,7 @@ private:
     KvFmt kv_ = KvFmt::Fp8;
     int device_ = 0, fd_ = -1;
     int64_t ctx_ = kDefaultContext;
+    int64_t kv_resident_ = 0;
     int reserve_mib_ = 0;
     std::unique_ptr<core::ExpertTier> tier_;
     std::unique_ptr<TierExperts> experts_;
@@ -202,7 +207,11 @@ std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::str
 /// The device bytes of a position's cells (every cache's, side by side) and of a slot's own state and graphs.
 uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp);
 uint64_t slot_bytes(const Geometry& g, bool mtp);
-/// The device bytes of the batch window's shared scratch for `rows` rows (0: none).
-uint64_t batch_bytes(const Geometry& g, int rows, int64_t context);
+/// With --kv-resident: the device bytes of a position's indexer keys (every layer's), and of its key/value rows.
+uint64_t idx_cell_bytes(const Geometry& g, bool mtp);
+uint64_t kv_cell_bytes(const Geometry& g, KvFmt kv, bool mtp);
+/// The device bytes of the batch window's shared scratch for `rows` rows (0: none); far_rb > 0: and the card's copy of
+/// a window's far picks (--kv-resident), rows of far_rb bytes.
+uint64_t batch_bytes(const Geometry& g, int rows, int64_t context, int64_t far_rb = 0);
 
 }  // namespace basalt::models::mistral5

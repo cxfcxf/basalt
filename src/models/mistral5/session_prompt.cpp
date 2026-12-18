@@ -15,8 +15,12 @@ namespace basalt::models::mistral5 {
 // buffers hold, `rows` set to those: the DeltaProduct states kept as they go, the MTP block's caches of the rows whose
 // next token is known, the conversation at pos0 + rows.
 bool Session::chunk(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, std::string& err) {
-    if (!prompt_->begin(stream_, rows, err)) return false;
+    // --kv-resident: a read past the card's rows stages each layer's far rows up to where the read ends
+    const int64_t end = std::max<int64_t>(read_end_, pos0 + rows);
+    const uint64_t far_bytes = resident_ && end > resident_ ? (uint64_t) (end - resident_) * (uint64_t) m_.far_row_bytes() : 0;
+    if (!prompt_->begin(stream_, rows, err, far_bytes)) return false;
     rows = std::min(rows, prompt_->chunk_rows());
+    chunk_end_ = pos0 + rows;
     Work& w = prompt_->work();
     const int E = g_.n_embd;
     prompt_->stage(tokens, rows, pos0, stream_);
@@ -70,6 +74,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     m_.draft_ctx(r.tokens, r.n_tokens, -1, stream_);   // the prompt's tokens the draft vocabulary lacks
+    read_end_ = r.pos + r.n_tokens;
     int done = 0;
     for (int t0 = 0; t0 < r.n_tokens;) {
         if (r.stop && r.stop()) break;

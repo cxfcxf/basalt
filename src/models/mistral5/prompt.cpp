@@ -108,6 +108,19 @@ bool PromptPath::init(std::string& err) {
     }
     blas_ = h;
     cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
+    // second cards: their experts' rows go to them; without room there for that, their experts are copied in (the bounce)
+    const Geometry& g = m_.geo();
+    core::ExpertTier* tier = m_.tier();
+    if (tier && !tier->peers().empty() && tier->peer_homes() > 0 && g.n_latent == kPeerLatent && g.n_ff_exp == kPeerFf) {
+        std::vector<int> cards;
+        for (const auto& p : tier->peers()) cards.push_back(p->device());
+        std::string why;
+        if (peers_.init(m_.device(), cards, kMaxChunk, g.n_used, g.n_moe, g.n_expert, g.clamp, why)) {
+            basalt::log::info("basalt mistral5", "prompt path: the second card computes its own experts' rows");
+            return true;
+        }
+        basalt::log::warn("basalt mistral5", "prompt path: the second card's experts are copied to the main card: %s", why.c_str());
+    }
     return open_bounce(err);
 }
 
@@ -124,6 +137,7 @@ uint64_t PromptPath::work_bytes(int rows) const {
     sum += mx::act_bytes(R, LT);
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
     sum += (uint64_t) R * g.n_embd * 2 + kBlasWorkspace;
+    if (peers_.on()) sum += peers_.main_bytes(rows);
     return sum + 32 * kMiB;   // the allocations' granules
 }
 
@@ -147,6 +161,7 @@ bool PromptPath::alloc_all(std::string& err) {
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     xb_ = (uint16_t*) a((size_t) R * g.n_embd * 2);
     blas_ws_ = a(kBlasWorkspace);
+    if (peers_.on()) peers_.main_buffers(rows_, a);
     if (!ok) {
         cudaGetLastError();
         free_all();
@@ -163,15 +178,18 @@ void PromptPath::free_all() {
     if (staging_) cudaFree(staging_);
     staging_ = nullptr;
     stage_n_ = 0;
+    if (kv_stage_) cudaFree(kv_stage_);
+    kv_stage_ = nullptr;
+    kv_stage_bytes_ = 0;
     *w_ = Work{};
     eb_ = ExpertBufs{};
 }
 
-bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
+bool PromptPath::begin(cudaStream_t st, int rows, std::string& err, uint64_t far_bytes) {
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
     if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
-    if (began_ && rows_ >= want) return true;
+    if (began_ && rows_ >= want && kv_stage_bytes_ >= far_bytes) return true;
     if (began_ && !end(st, err)) return false;
     rows_ = want;
     const Geometry& g = m_.geo();
@@ -187,13 +205,16 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
         int most = 0;
         for (int l = 0; l < NL; ++l) {
             int n = 0;
-            for (int e = 0; e < NE; ++e) n += tier->locate(l, e).dev == nullptr;
+            for (int e = 0; e < NE; ++e) {
+                const core::ExpertTier::Source src = tier->locate(l, e);
+                n += src.dev == nullptr && !(peers_.on() && src.peer);
+            }
             most = std::max(most, n);
         }
         return most;
     };
     // the room: the buffers, and two layers' staging of the experts off the card, which grows as the tier lends
-    uint64_t own = work_bytes(rows_) + kMargin;
+    uint64_t own = work_bytes(rows_) + kMargin + far_bytes;
     int most = most_off();
     for (int round = 0;; ++round) {
         const uint64_t need = own + 2 * (uint64_t) most * slot;   // above the tier's floor
@@ -209,7 +230,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
             rows_ = fit_ = std::max(kMinChunk, rows_ / 2);
             basalt::log::info("basalt mistral5", "prompt path: chunks of %d rows (the card is %llu MiB short for wider)", rows_,
                               (unsigned long long) (short_b >> 20));
-            own = work_bytes(rows_) + kMargin;
+            own = work_bytes(rows_) + kMargin + far_bytes;
             round = -1;
             continue;
         }
@@ -238,15 +259,32 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
             return false;
         }
     }
+    if (far_bytes > 0) {
+        if (cudaMalloc((void**) &kv_stage_, far_bytes) != cudaSuccess) {
+            cudaGetLastError();
+            kv_stage_ = nullptr;
+            free_all();
+            err = "no device memory for the staging of the far key/value rows (" + std::to_string(far_bytes >> 20) + " MiB)";
+            return false;
+        }
+        kv_stage_bytes_ = far_bytes;
+    }
     bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(L, g.clamp);
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
+    std::vector<const uint8_t*> there((size_t) NL * NE, nullptr);   // the experts a second card computes in place
+    std::vector<int> card_of((size_t) NL, -1);
     for (int l = 0; l < NL; ++l) {
         int k = 0, nb = 0;
         for (int e = 0; e < NE; ++e) {
             const core::ExpertTier::Source src = tier->locate(l, e);
             const uint8_t* dev = src.dev;
+            if (!dev && src.peer && peers_.on()) {   // its pairs are left out of the main card's products
+                there[(size_t) l * NE + e] = src.peer;
+                card_of[(size_t) l] = tier->peer_card_index(l);
+                continue;
+            }
             if (!dev) {
                 dev = staging_ + ((size_t) (l & 1) * stage_n_ + k) * slot;
                 Staged x{k++, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes};
@@ -263,6 +301,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
             up[(size_t) l * NE + e] = dev;
             dn[(size_t) l * NE + e] = dev + L.down_off;
         }
+    }
+    if (peers_.on() && !peers_.place(std::move(there), std::move(card_of), err)) {
+        free_all();
+        return false;
     }
     cudaMemcpyAsync((void*) up_ptrs_, up.data(), up.size() * sizeof(void*), cudaMemcpyHostToDevice, st);
     cudaMemcpyAsync((void*) dn_ptrs_, dn.data(), dn.size() * sizeof(void*), cudaMemcpyHostToDevice, st);

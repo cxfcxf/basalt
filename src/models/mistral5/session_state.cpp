@@ -8,7 +8,11 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/log.hpp"
 
+#include <sys/mman.h>
+
 #include <algorithm>
+#include <cstring>
+#include <stdexcept>
 #include <cstdio>
 #include <mutex>
 
@@ -16,6 +20,90 @@ namespace basalt::models::mistral5 {
 
 namespace {
 constexpr int kCellFormat = 0x4d35;   // a conversation image of this model's cells: the range's bytes as they lie
+constexpr int kSplitFormat = 0x4d36;  // --kv-resident's: the indexer range's bytes, then the key/value rows (below)
+
+// --kv-resident's key/value rows of `positions` positions as one image: the card's range (min(positions, resident)
+// positions at its stride), then each cache's far rows packed. `to_image`: card and RAM into the image, else back.
+bool split_rows(core::ConversationBuffer& img, int64_t positions, int64_t resident, int64_t kcs, uint8_t* kv_cells,
+                const std::vector<SdsaCache*>& caches, bool to_image) {
+    const int64_t near = std::min(positions, resident), far = positions - near;
+    const size_t near_bytes = (size_t) near * (size_t) kcs;
+    bool ok = img.visit(0, near_bytes, [&](uint8_t* p, size_t n, size_t at) {
+        return core::device_copy(to_image ? p : kv_cells + at, to_image ? kv_cells + at : p, n,
+                                 to_image ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice) == cudaSuccess;
+    });
+    size_t off = near_bytes;
+    for (SdsaCache* c : caches) {
+        if (!ok || far <= 0) break;
+        const size_t bytes = (size_t) far * kv_row_bytes(c->fmt);
+        ok = img.visit(off, bytes, [&](uint8_t* p, size_t n, size_t at) {
+            if (to_image) std::memcpy(p, c->far + at - off, n);
+            else std::memcpy(c->far + at - off, p, n);
+            return true;
+        });
+        off += bytes;
+    }
+    return ok;
+}
+size_t split_bytes(int64_t positions, int64_t resident, int64_t kcs, const std::vector<SdsaCache*>& caches) {
+    const int64_t near = std::min(positions, resident), far = positions - near;
+    size_t n = (size_t) near * (size_t) kcs;
+    for (SdsaCache* c : caches) n += (size_t) std::max<int64_t>(far, 0) * kv_row_bytes(c->fmt);
+    return n;
+}
+}
+
+// --kv-resident: the far rows of positions up to `positions` page-locked (whole grains, each cache's piece on its own),
+// so the card reads and writes them at their own addresses.
+bool Session::far_grow(int64_t positions, std::string& err) {
+    if (!resident_ || positions <= resident_) return true;
+    const int64_t want = std::min(far_span_, (positions - resident_ + kFarGrain - 1) / kFarGrain * kFarGrain);
+    if (want <= far_reg_) return true;
+    for (SdsaCache* c : far_caches()) {
+        const size_t rb = kv_row_bytes(c->fmt);
+        void* at = c->far + (size_t) far_reg_ * rb;
+        const size_t bytes = (size_t) (want - far_reg_) * rb;
+        if (cudaHostRegister(at, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
+            cudaGetLastError();
+            err = "--kv-resident: cannot page-lock " + std::to_string(bytes >> 20) + " MiB of RAM for the far rows";
+            return false;
+        }
+        far_regs_.push_back({at, bytes});
+    }
+    far_reg_ = want;
+    far_marks_.push_back(want);
+    return true;
+}
+
+void Session::far_stage(const SdsaCache& c, int64_t rows, uint8_t* to) {
+    const size_t rb = kv_row_bytes(c.fmt);
+    int64_t at = 0;
+    for (const int64_t mark : far_marks_) {
+        const int64_t end = std::min(mark, rows);
+        if (end <= at) continue;
+        if (cudaMemcpyAsync(to + (size_t) at * rb, c.far + (size_t) at * rb, (size_t) (end - at) * rb, cudaMemcpyHostToDevice, stream_) !=
+            cudaSuccess)
+            break;
+        at = end;
+    }
+    if (at < rows) {
+        cudaGetLastError();
+        throw std::runtime_error("mistral5: the far key/value rows did not copy to the card");
+    }
+}
+
+// The far rows' RAM given back (the conversation left the card).
+void Session::far_release() {
+    if (far_regs_.empty()) return;
+    if (stream_) cudaStreamSynchronize(stream_);
+    for (const auto& [at, bytes] : far_regs_) {
+        cudaHostUnregister(at);
+        madvise(at, bytes, MADV_DONTNEED);
+    }
+    cudaGetLastError();
+    far_regs_.clear();
+    far_marks_.clear();
+    far_reg_ = 0;
 }
 
 bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
@@ -25,6 +113,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
         err = "position " + std::to_string(positions - 1) + " is past the context of " + std::to_string(m_.context());
         return false;
     }
+    if (!far_grow(positions, err)) return false;
     core::SharedKvPool& pool = m_.kv_pool();
     {
         const std::lock_guard<std::mutex> lk(pool.mu);
@@ -107,7 +196,10 @@ void Session::kv_trim(int64_t positions) {
     cudaStreamSynchronize(stream_);
     pk_.trim(positions, m_.kv_pool());
     backed_ = positions;
-    if (positions == 0) stale_ = false;   // the conversation left the card: the next starts at 0 or is restored
+    if (positions == 0) {
+        stale_ = false;
+        far_release();
+    }   // the conversation left the card: the next starts at 0 or is restored
 }
 
 std::string Session::kv_pool_line() const {
@@ -158,7 +250,7 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
     kv.clear();
     core::ConversationKv k;
-    k.format = kCellFormat;
+    k.format = resident_ ? kSplitFormat : kCellFormat;
     k.page_size = 1;
     k.cells = positions;
     k.head_dim = cs_;
@@ -167,14 +259,21 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
             return core::device_copy(p, cells_ + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
         }))
         return {model::Status::Error, "mistral5: reading the cells back failed"};
+    if (resident_) {
+        const auto caches = far_caches();
+        k.v.resize_for_overwrite(split_bytes(positions, resident_, kcs_, caches));
+        if (!split_rows(k.v, positions, resident_, kcs_, kv_cells_, caches, true))
+            return {model::Status::Error, "mistral5: reading the key/value rows back failed"};
+    }
     kv.push_back(std::move(k));
     return {};
 }
 
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "mistral5: positions past the context"};
-    if (kv.size() != 1 || kv[0].format != kCellFormat || kv[0].cells != positions || kv[0].head_dim != cs_ ||
-        kv[0].k.size() < (size_t) positions * (size_t) cs_)
+    if (kv.size() != 1 || kv[0].format != (resident_ ? kSplitFormat : kCellFormat) || kv[0].cells != positions ||
+        kv[0].head_dim != cs_ || kv[0].k.size() < (size_t) positions * (size_t) cs_ ||
+        (resident_ && kv[0].v.size() < split_bytes(positions, resident_, kcs_, far_caches())))
         return {model::Status::Error, "mistral5: a parked conversation has other cells"};
     if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
@@ -182,6 +281,8 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
             return core::device_copy(cells_ + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
         }))
         return {model::Status::Error, "mistral5: writing the cells back failed"};
+    if (resident_ && !split_rows(const_cast<core::ConversationBuffer&>(kv[0].v), positions, resident_, kcs_, kv_cells_, far_caches(), false))
+        return {model::Status::Error, "mistral5: writing the key/value rows back failed"};
     return {};
 }
 

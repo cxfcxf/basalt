@@ -196,17 +196,43 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     const float scale = 1.0f / std::sqrt((float) g_.head_dim);
     const auto attend = [&](const SdsaCache& sc, int row0, int nrows, int64_t kb) {
         const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(kb, 1)));
-        for (int r0 = row0; r0 < row0 + nrows; r0 += pass) {   // the scores' scratch holds a pass
-            const int n = std::min(pass, row0 + nrows - r0);
-            idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc, kb, w.scores,
-                       kb, stream_);
-            idx_topk(w.scores, kb, pos + r0, n, g_.top_k, kb, w.sel, w.top_scr, stream_);
-            if (prompt_rows(rows))   // a prompt chunk: a block per row, no chunk scratch
-                sdsa_attend_rows(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc,
-                                 w.att + (size_t) r0 * qd, stream_);
-            else
-                sdsa_attend(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc, kb, w.attn_scr,
-                            w.att + (size_t) r0 * qd, stream_);
+        // --kv-resident: keys past the card's rows. A chunk reads the layer's far rows staged on the card at once (or in
+        // place over the bus when no staging is open); a window copies each row's far picks to the card first.
+        const bool far_keys = sc.far && kb > sc.resident;
+        const int64_t rb = (int64_t) kv_row_bytes(sc.fmt);
+        KvFar staged{};
+        if (far_keys && prompt_rows(rows)) {   // a chunk's rows read keys below its end (the MTP block passes the context)
+            const int64_t far_rows = std::max<int64_t>(std::min(kb, chunk_end_) - sc.resident, 0);
+            if (prompt_->kv_stage() && (uint64_t) (far_rows * rb) <= prompt_->kv_stage_bytes()) {
+                far_stage(sc, far_rows, prompt_->kv_stage());
+                staged = KvFar{prompt_->kv_stage(), sc.resident, rb, 1};
+            } else {
+                staged = KvFar{sc.far, sc.resident, rb, 1};
+            }
+        }
+        // a chunk attends for as many rows at once as the picks' buffer holds: the scores' holds far fewer deep in a context
+        const int wide = prompt_rows(rows) ? std::max(pass, w.pass) : pass;
+        for (int g0 = row0; g0 < row0 + nrows; g0 += wide) {
+            const int gn = std::min(wide, row0 + nrows - g0);
+            for (int r0 = g0; r0 < g0 + gn; r0 += pass) {   // the scores' scratch holds a pass
+                const int n = std::min(pass, g0 + gn - r0);
+                int32_t* sel = w.sel + (size_t) (r0 - g0) * g_.top_k;
+                idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc, kb, w.scores,
+                           kb, stream_);
+                idx_topk(w.scores, kb, pos + r0, n, g_.top_k, kb, sel, w.top_scr, stream_);
+            }
+            if (prompt_rows(rows)) {   // a prompt chunk: a block per row, no chunk scratch
+                sdsa_attend_rows(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale, sc,
+                                 w.att + (size_t) g0 * qd, stream_, staged);
+            } else {
+                KvFar picks{};
+                if (far_keys) {
+                    sdsa_gather_far(pos + g0, w.sel, gn, g_.top_k, sc, nullptr, m_.batch().near, stream_);
+                    picks = KvFar{m_.batch().near, sc.resident, rb, 2};
+                }
+                sdsa_attend(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale, sc, kb, w.attn_scr,
+                            w.att + (size_t) g0 * qd, stream_, nullptr, picks);
+            }
         }
     };
     if (segs_.empty() || state == -1) {
@@ -224,8 +250,14 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
             most = std::max(most, sg.keys);
         }
         const SdsaCache& c0 = seg_cache(segs_[0], state);
+        const size_t table = (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap;
+        KvFar picks{};
+        if (c0.far && most > c0.resident) {   // --kv-resident: every row's far picks to the card, each from its own rows
+            sdsa_gather_far(pos, w.sel, rows, g_.top_k, c0, m_.batch().row_far + table, m_.batch().near, stream_);
+            picks = KvFar{m_.batch().near, c0.resident, (int64_t) kv_row_bytes(c0.fmt), 2};
+        }
         sdsa_attend(w.proj, ld, pos, w.sel, rows, g_.n_head, g_.top_k, scale, c0, most, w.attn_scr, w.att, stream_,
-                    m_.batch().row_kv + (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap);
+                    m_.batch().row_kv + table, picks);
     }
     mx8(w, s.out, w.att, rows, out);
 }
@@ -246,7 +278,10 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
     if (prompt_rows(rows)) {   // a prompt chunk: the products on the tensor cores, every expert on the card or staged
         prompt_->route(x, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw, w.lat, stream_);
         prompt_->latent(w.lat, rows, stream_);
-        prompt_->experts(mw.layer, w.ids, rows, w.ex_rows, stream_);
+        PeerPrompt& peers = prompt_->peers();
+        const bool away = peers.takes(mw.layer);   // a second card computes the rows of its own experts (moe_finish joins them)
+        if (away) peers.send(mw.layer, w.ids, w.rw, w.lat, rows, stream_);
+        prompt_->experts(mw.layer, away ? peers.own() : w.ids, rows, w.ex_rows, stream_);
     } else {
         bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, w.ids, w.rw, stream_);
         bf16(mw.lat_down.w, LT, E, x, rows, w.lat, LT);
@@ -262,7 +297,13 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
                             warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0);
     else if (!prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
         m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
-    latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
+    if (prompt_rows(rows) && prompt_->peers().takes(mw.layer)) {
+        PeerPrompt& peers = prompt_->peers();
+        peers.run();   // the main card has the block's mixer and shared expert queued by now
+        latent_combine_part(w.ex_rows, w.rw, peers.own(), peers.join(stream_), rows, k, mw.lat_norm, g_.rms_eps, w.latn, stream_);
+    } else {
+        latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
+    }
     bf16(mw.lat_up.w, E, LT, w.latn, rows, out, E);
 }
 

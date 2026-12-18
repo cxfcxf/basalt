@@ -10,6 +10,7 @@
 #pragma once
 
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/peer_prompt.hpp"
 
 #include <cuda_runtime.h>
 
@@ -61,7 +62,11 @@ public:
 
     /// Before a read of `rows` more rows: the tier lends the room, the buffers (for up to kMaxChunk of them) and the
     /// staging open and the experts' tables are written. Nothing when already begun with buffers that wide.
-    bool begin(cudaStream_t st, int rows, std::string& err);
+    /// `far_bytes`: --kv-resident's staging of a layer's far key/value rows (kv_stage) borrowed beside them.
+    bool begin(cudaStream_t st, int rows, std::string& err, uint64_t far_bytes = 0);
+    /// --kv-resident: a layer's far key/value rows copied to the card for a chunk's attention (null: none open).
+    uint8_t* kv_stage() const { return kv_stage_; }
+    uint64_t kv_stage_bytes() const { return kv_stage_bytes_; }
     /// The rows a chunk of the open buffers takes.
     int chunk_rows() const { return rows_; }
     /// The room back to the tier (its copies refilled); before a window decodes.
@@ -71,6 +76,8 @@ public:
 
     /// The chunk's tokens (null: picture rows) and positions pos0.. to the work's io.
     void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
+    /// The second cards' part of the routed experts, computed where they live (off: none, or no room: copied in).
+    PeerPrompt& peers() { return peers_; }
     /// The first two MoE layers' staging copies, at a chunk's start.
     void start(cudaStream_t st);
     /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 tensor cores.
@@ -125,6 +132,8 @@ private:
     const void** dn_ptrs_ = nullptr;
     uint8_t* staging_ = nullptr;
     int stage_n_ = 0;
+    uint8_t* kv_stage_ = nullptr;
+    uint64_t kv_stage_bytes_ = 0;
     struct Staged {
         int k;
         const uint8_t* host;      // null: homed on a second card (gpu-mode peer), copied in through bounce_
@@ -142,6 +151,7 @@ private:
         int n = 0;
     } bounce_;
     bool open_bounce(std::string& err);
+    PeerPrompt peers_;
     uint8_t* bounce_slot(int b, int j) const { return bounce_.host + ((size_t) b * bounce_.n + j) * m_.stage_slot(); }
     std::vector<std::vector<Staged>> ram_;           // [moe layer] the experts copied in, by staging slot
 };

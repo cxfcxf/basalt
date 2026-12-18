@@ -181,9 +181,31 @@ struct SdsaCache {
     /// The cell stride: a position's cells of every cache side by side in one range (core::PooledKv::add_cells), each
     /// cache's rows `cs` bytes apart; 0: each cache's rows packed on their own.
     int64_t cs = 0;
+    /// --kv-resident: the key/value rows of positions from `resident` on are in page-locked RAM, not at kv: position p's
+    /// at far + (p - resident) * kv_row_bytes(fmt) (a host address the device reads and writes over the bus). kv holds
+    /// the positions below `resident` at their own stride `kcs` (0: cs). far null: every row at kv.
+    uint8_t* far = nullptr;
+    int64_t resident = 0;
+    int64_t kcs = 0;
 };
-constexpr int64_t kv_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kv_row_bytes(c.fmt); }
+constexpr int64_t kv_stride(const SdsaCache& c) { return c.kcs ? c.kcs : c.cs ? c.cs : (int64_t) kv_row_bytes(c.fmt); }
 constexpr int64_t idx_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kIdxRowBytes; }
+
+/// Where an attention launch reads the key/value rows of positions from `resident` on (keys below it at the cache's kv):
+/// mode 0 none (every key below resident), 1 by position (row p at base + (p - resident) * rb: the far rows themselves, or
+/// a prompt layer's staged copy of them), 2 by pick (row r's j-th pick at base + (r * top_k + j) * rb: the picks
+/// sdsa_gather_far copied to the card).
+struct KvFar {
+    const uint8_t* base = nullptr;
+    int64_t resident = 0;
+    int64_t rb = 0;
+    int mode = 0;
+};
+/// Each picking row's picks at or past c.resident (rows whose pos[r] + 1 exceeds top_k; sel [rows][top_k]) copied from
+/// the far rows to near + (r * top_k + j) * kv_row_bytes(c.fmt), the KvFar mode 2 layout. With `row_far` (device [rows])
+/// row r reads its own conversation's far rows. Rows past `rows` are not touched.
+void sdsa_gather_far(const int32_t* pos, const int32_t* sel, int rows, int top_k, const SdsaCache& c,
+                     const uint8_t* const* row_far, uint8_t* near, void* stream);
 
 /// The rows' keys and values (k, v: 256 values each at row r * ld) into their positions' cache rows.
 void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream);
@@ -214,11 +236,11 @@ size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys);
 /// row_kv[r] (c's format and stride), not at c.kv: the rows of several conversations in one launch, each as alone.
 void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
                  float scale, const SdsaCache& c, int64_t max_keys, void* scratch, float* out, void* stream,
-                 const uint8_t* const* row_kv = nullptr);
+                 const uint8_t* const* row_kv = nullptr, KvFar far = {});
 /// The same attention for a prompt chunk's rows: a block per row over all its keys in one online softmax (the same tiles,
 /// no chunk split), no scratch.
 void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
-                      float scale, const SdsaCache& c, float* out, void* stream);
+                      float scale, const SdsaCache& c, float* out, void* stream, KvFar far = {});
 
 // ---- [vision] the image encoder's glue (its products run on cuBLAS). Rows are patches in raster order of the patch grid.
 

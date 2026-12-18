@@ -76,7 +76,8 @@ __device__ float int8_group(const float (&x)[4], uint8_t* codes, int lane) {
 
 // A warp per (row, group of 128): groups 0, 1 the key's, 2, 3 the value's.
 __global__ void kv_store_kernel(const float* __restrict__ k, const float* __restrict__ v, int64_t ld,
-                                const int32_t* __restrict__ pos, uint8_t* __restrict__ cache, int64_t cs, int fmt) {
+                                const int32_t* __restrict__ pos, uint8_t* __restrict__ cache, int64_t cs, int fmt,
+                                uint8_t* __restrict__ far, int64_t resident) {
     bk::pdl_wait();
     const int r = blockIdx.x, g = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const float* src = (g < 2 ? k : v) + (size_t) r * ld + (g & 1) * 128;
@@ -84,7 +85,8 @@ __global__ void kv_store_kernel(const float* __restrict__ k, const float* __rest
 #pragma unroll
     for (int i = 0; i < 4; ++i) x[i] = src[lane + 32 * i];
     const KvFmt f = (KvFmt) fmt;
-    uint8_t* row = cache + (size_t) pos[r] * cs;
+    const int64_t p = pos[r];
+    uint8_t* row = far && p >= resident ? far + (size_t) (p - resident) * kv_row_bytes(f) : cache + (size_t) p * cs;
     if (f == KvFmt::Bf16) {
         uint16_t* b = reinterpret_cast<uint16_t*>(row) + g * 128;
 #pragma unroll
@@ -250,81 +252,117 @@ constexpr int kTopThreads = 1024;
 constexpr int kTopChunkKeys = 32768;   // the keys of a chunk, at least
 constexpr int kTopMaxChunks = 64;
 
+constexpr int kCandidates = 4096;   // keys a block refines on chip: twice the indexer's picks
 struct TopShared {
-    uint32_t hist[256];
+    uint32_t hist[2048];
+    uint32_t keys[kCandidates];
+    int indices[kCandidates];
+    uint32_t size;   // all keys at or above this pass's threshold prefix
     uint32_t prefix, want;
-    int warp_cnt[kTopThreads / 32];
-    int wt[kTopThreads / 32];
-    int base;
+    uint32_t counts[kTopThreads / 32];
 };
-
-// The `take` elements of the n that rank first (a larger key first, the lower index on a tie): out(rank, i) for each, ranks
-// in index order. elem(i, key) gives an element's key, or false for a hole.
+// The `take` (at most kCandidates) of the n elements that rank first (a larger key first, the lower index on a tie):
+// out(rank, i) for each, ranks in index order. elem(i, key) gives an element's key, or false for a hole. The first pass
+// counts 11 bits of every key, the next ones 7; once every possible winner fits on the chip its key and index stay there,
+// in order, so most rows read their scores three times and not five.
 template <class Elem, class Out>
 __device__ __forceinline__ void top_select(TopShared& sm, int64_t n, uint32_t take, Elem elem, Out out) {
-    uint32_t pre = 0, mask = 0;
-    uint32_t want = take;   // keys still to take at or below the prefix
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        for (int i = threadIdx.x; i < 256; i += kTopThreads) sm.hist[i] = 0;
+    constexpr unsigned full = 0xffffffffu;
+    static_assert(kTopThreads == 32 * 32);
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    uint32_t pre = 0, mask = 0, want = take;
+    int local = 0;   // zero until the candidate list fits in shared memory
+    const unsigned lt = (1u << lane) - 1u;
+    for (int shift = 21; shift >= 0; shift -= 7) {
+        const int bins = shift == 21 ? 2048 : 128;
+        for (int b = threadIdx.x; b < bins; b += kTopThreads)
+            sm.hist[b] = 0;
         __syncthreads();
-        for (int64_t i = threadIdx.x; i < n; i += kTopThreads) {
+        const int limit = local ? local : int(n);
+#pragma unroll 4
+        for (int i = threadIdx.x; i < limit; i += kTopThreads) {
             uint32_t k;
-            if (elem(i, k) && (k & mask) == pre) atomicAdd(&sm.hist[(k >> shift) & 255u], 1u);
+            if (local)
+                k = sm.keys[i];
+            else if (!elem(i, k))
+                continue;
+            if ((k & mask) == pre) {
+                const unsigned digit = (k >> shift) & (bins - 1);
+                const unsigned peers = __match_any_sync(__activemask(), digit);
+                if (__ffs(peers) == lane + 1)
+                    atomicAdd(&sm.hist[digit], __popc(peers));
+            }
         }
         __syncthreads();
-        if (threadIdx.x == 0) {
-            uint32_t acc = 0;
-            int d = 255;
-            for (; d > 0; --d) {
-                if (acc + sm.hist[d] >= want) break;
-                acc += sm.hist[d];
-            }
-            sm.prefix = pre | ((uint32_t) d << shift);
-            sm.want = want - acc;
+        // Sum the bins in descending order. Two bins per thread, with the first two warps refining.
+        const int hi = bins - 1 - int(threadIdx.x) * 2;
+        const uint32_t a = hi >= 0 ? sm.hist[hi] : 0;
+        const uint32_t b = hi >= 0 ? sm.hist[hi - 1] : 0;
+        const uint32_t count = a + b;
+        const unsigned total = __reduce_add_sync(full, count);
+        if (!lane)
+            sm.counts[w] = total;
+        __syncthreads();
+        const unsigned prior = __reduce_add_sync(full, lane < w ? sm.counts[lane] : 0u);
+        unsigned end = count;
+#pragma unroll
+        for (int i = 1; i < 32; i *= 2) {
+            const unsigned x = __shfl_up_sync(full, end, i);
+            if (lane >= i)
+                end += x;
+        }
+        end += prior;
+        if (end >= want && end - count < want) {
+            const bool first = end - b >= want;
+            sm.prefix = pre | uint32_t(first ? hi : hi - 1) << shift;
+            sm.size = take - want + (first ? end - b : end);
+            sm.want = want - (first ? end - count : end - b);
         }
         __syncthreads();
         pre = sm.prefix;
         want = sm.want;
-        mask |= 255u << shift;
-        __syncthreads();
-    }
-    // pre: the threshold key; want: the ties to take (the lowest indices first)
-    const uint32_t thr = pre;
-    if (threadIdx.x == 0) sm.base = 0;
-    __syncthreads();
-    int ties_taken = 0;   // block-uniform
-    for (int64_t c0 = 0; c0 < n; c0 += kTopThreads) {
-        const int64_t i = c0 + threadIdx.x;
-        uint32_t k = 0;
-        const bool valid = i < n && elem(i, k);
-        const bool above = valid && k > thr, tie = valid && k == thr;
-        // the ties before this one in the chunk
-        const unsigned tb = __ballot_sync(0xffffffffu, tie);
-        const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
-        if (lane == 0) sm.wt[w] = __popc(tb);
-        __syncthreads();
-        int before_t = 0, all_t = 0;
-        for (int j = 0; j < kTopThreads / 32; ++j) {
-            if (j < w) before_t += sm.wt[j];
-            all_t += sm.wt[j];
+        mask = ~0u << shift;
+        // Once every possible winner fits, narrow the threshold on shared keys. Preserve cell order for ties.
+        const int compact = int(sm.size);
+        if (shift && (local || compact > kCandidates))
+            continue;
+        unsigned base = 0, ties = 0;
+        for (int c0 = 0; c0 < limit; c0 += kTopThreads) {
+            const int i = c0 + threadIdx.x;
+            uint32_t k = 0;
+            bool valid = i < limit;
+            if (valid && local)
+                k = sm.keys[i];
+            else if (valid)
+                valid = elem(i, k);
+            const bool above = valid && (shift ? k >= pre : k > pre);
+            const bool tie = valid && !shift && k == pre;
+            const unsigned ab = __ballot_sync(full, above), tb = __ballot_sync(full, tie);
+            if (lane == 0)
+                sm.counts[w] = __popc(ab) | (unsigned(__popc(tb)) << 16);
+            __syncthreads();
+            const unsigned cw = sm.counts[lane];
+            const unsigned before = __reduce_add_sync(full, lane < w ? cw : 0u);
+            const unsigned all = __reduce_add_sync(full, cw);
+            __syncthreads();
+            const unsigned eq = (before >> 16) + __popc(tb & lt);
+            if (above || (tie && eq < want - ties)) {
+                const int rank = int(base + (before & 0xffffu) + __popc(ab & lt) + min(eq, want - ties));
+                if (shift) {
+                    sm.keys[rank] = k;
+                    sm.indices[rank] = i;
+                } else {
+                    out(rank, local ? sm.indices[i] : i);
+                }
+            }
+            const unsigned keep = min(all >> 16, want - ties);
+            base += (all & 0xffffu) + keep;
+            ties += keep;
+            if (base == (shift ? unsigned(compact) : take))
+                break;
         }
-        const unsigned lt = (1u << lane) - 1u;
-        const int my_t = ties_taken + before_t + __popc(tb & lt);
-        const bool keep = above || (tie && my_t < (int) want);
-        const unsigned kb = __ballot_sync(0xffffffffu, keep);
         __syncthreads();
-        if (lane == 0) sm.warp_cnt[w] = __popc(kb);
-        __syncthreads();
-        int before = 0, total = 0;
-        for (int j = 0; j < kTopThreads / 32; ++j) {
-            if (j < w) before += sm.warp_cnt[j];
-            total += sm.warp_cnt[j];
-        }
-        if (keep) out(sm.base + before + __popc(kb & lt), i);
-        ties_taken += all_t;
-        __syncthreads();
-        if (threadIdx.x == 0) sm.base += total;
-        __syncthreads();
+        local = compact;
     }
 }
 
@@ -394,6 +432,14 @@ constexpr int kAttnThreads = 256;
 constexpr int kAttnKeys = 32;
 constexpr int kAttnChunk = 64;
 constexpr int kAttnSlice = 128;           // rows a scratch holds
+
+// Row r's j-th key (position `key`): at the cache's kv below the far rows' first position, else where `far` says (KvFar).
+__device__ __forceinline__ const uint8_t* key_row(const uint8_t* cache, size_t rb, const KvFar& far, int64_t key, int r, int top_k,
+                                                  int64_t j) {
+    if (far.mode == 0 || key < far.resident) return cache + (size_t) key * rb;
+    return far.mode == 1 ? far.base + (size_t) (key - far.resident) * (size_t) far.rb
+                         : far.base + ((size_t) r * top_k + (size_t) j) * (size_t) far.rb;
+}
 constexpr int kKvLd = kSdsaHeadDim + 8;   // bf16 a staged row: 528 B, so ldmatrix's 8 rows hit 32 banks
 constexpr int kPLd = kAttnKeys + 8;
 
@@ -452,7 +498,8 @@ __global__ void __launch_bounds__(kAttnThreads) attend_kernel(const float* __res
                                                               int heads, int top_k, float scale,
                                                               const uint8_t* __restrict__ cache0,
                                                               const uint8_t* const* __restrict__ row_cache, int64_t cs, int fmt,
-                                                              int chunks, Part* __restrict__ parts, float* __restrict__ outs, int r0) {
+                                                              int chunks, Part* __restrict__ parts, float* __restrict__ outs, int r0,
+                                                              KvFar far) {
     bk::pdl_wait();
     const int r = r0 + blockIdx.y, c = blockIdx.x, rs = blockIdx.y;
     const uint8_t* __restrict__ cache = row_cache ? row_cache[r] : cache0;
@@ -493,7 +540,7 @@ __global__ void __launch_bounds__(kAttnThreads) attend_kernel(const float* __res
             uint2 w = make_uint2(0u, 0u);
             if (kk < nt) {
                 const int64_t key = n > top_k ? (int64_t) sel[(size_t) r * top_k + t0 + kk] : t0 + kk;
-                w = kv_bf16x4(cache + (size_t) key * rb, part, e, f);
+                w = kv_bf16x4(key_row(cache, rb, far, key, r, top_k, t0 + kk), part, e, f);
             }
             *reinterpret_cast<uint2*>(part ? &sm.v[kk][e] : &sm.k[kk][e]) = w;
         }
@@ -502,7 +549,7 @@ __global__ void __launch_bounds__(kAttnThreads) attend_kernel(const float* __res
             float sc = 0.f;
             if (kk < nt) {
                 const int64_t key = n > top_k ? (int64_t) sel[(size_t) r * top_k + t0 + kk] : t0 + kk;
-                sc = f == KvFmt::Bf16 ? 1.f : reinterpret_cast<const float*>(cache + (size_t) key * rb + 2 * kSdsaHeadDim)[j];
+                sc = f == KvFmt::Bf16 ? 1.f : reinterpret_cast<const float*>(key_row(cache, rb, far, key, r, top_k, t0 + kk) + 2 * kSdsaHeadDim)[j];
             }
             (j < 2 ? sm.ks[j] : sm.vs[j - 2])[kk] = sc;
         }
@@ -610,7 +657,7 @@ __global__ void __launch_bounds__(kAttnThreads) attend_rows_kernel(const float* 
                                                                    const int32_t* __restrict__ pos,
                                                                    const int32_t* __restrict__ sel, int heads, int top_k,
                                                                    float scale, const uint8_t* __restrict__ cache, int64_t cs,
-                                                                   int fmt, float* __restrict__ out, int r0) {
+                                                                   int fmt, float* __restrict__ out, int r0, KvFar far) {
     const int r = r0 + blockIdx.x;
     const int64_t n = (int64_t) pos[r] + 1;
     const int64_t nk = n > top_k ? top_k : n;
@@ -651,14 +698,14 @@ __global__ void __launch_bounds__(kAttnThreads) attend_rows_kernel(const float* 
             raw[j] = make_uint2(0u, 0u);
             if (kk < nt) {
                 const int64_t key = rsel ? (int64_t) rsel[t0 + kk] : t0 + kk;
-                raw[j] = kv_raw4(cache + (size_t) key * rb, part, e, f);
+                raw[j] = kv_raw4(key_row(cache, rb, far, key, r, top_k, t0 + kk), part, e, f);
             }
         }
         if (threadIdx.x < kAttnKeys * 4) {
             sraw = 0.f;
             if (skk < nt) {
                 const int64_t key = rsel ? (int64_t) rsel[t0 + skk] : t0 + skk;
-                sraw = f == KvFmt::Bf16 ? 1.f : reinterpret_cast<const float*>(cache + (size_t) key * rb + 2 * kSdsaHeadDim)[sj];
+                sraw = f == KvFmt::Bf16 ? 1.f : reinterpret_cast<const float*>(key_row(cache, rb, far, key, r, top_k, t0 + skk) + 2 * kSdsaHeadDim)[sj];
             }
         }
     };
@@ -752,6 +799,20 @@ __global__ void __launch_bounds__(kAttnThreads) attend_rows_kernel(const float* 
     }
 }
 
+// Grid (row, picks / 8), a warp a pick: a picking row's picks at or past the far rows' first position copied from page-locked
+// RAM to near (KvFar mode 2), 16 bytes a lane, many picks in flight so the bus runs at its rate.
+__global__ void __launch_bounds__(256) gather_far_kernel(const int32_t* __restrict__ pos, const int32_t* __restrict__ sel,
+                                                         int top_k, const uint8_t* far, const uint8_t* const* __restrict__ row_far,
+                                                         int64_t resident, int rb, uint8_t* __restrict__ near) {
+    const int r = blockIdx.x, j = blockIdx.y * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (j >= top_k || (int64_t) pos[r] + 1 <= top_k) return;
+    const int64_t key = sel[(size_t) r * top_k + j];
+    if (key < resident) return;
+    const uint8_t* src = (row_far ? row_far[r] : far) + (size_t) (key - resident) * rb;
+    uint8_t* dst = near + ((size_t) r * top_k + j) * rb;
+    for (int i = lane; i < rb / 16; i += 32) reinterpret_cast<uint4*>(dst)[i] = reinterpret_cast<const uint4*>(src)[i];
+}
+
 // Grid (head, row), a thread a dim: the head's chunks merged in order.
 __global__ void __launch_bounds__(kSdsaHeadDim) merge_kernel(const int32_t* __restrict__ pos, int top_k, int chunks,
                                                              const Part* __restrict__ parts, const float* __restrict__ outs,
@@ -782,7 +843,8 @@ int attn_chunks(int top_k, int64_t max_keys) {
 
 void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream) {
     if (rows <= 0) return;
-    bk::launch_pdl(kv_store_kernel, dim3(rows), dim3(128), 0, (cudaStream_t) stream, k, v, ld, pos, c.kv, kv_stride(c), (int) c.fmt);
+    bk::launch_pdl(kv_store_kernel, dim3(rows), dim3(128), 0, (cudaStream_t) stream, k, v, ld, pos, c.kv, kv_stride(c), (int) c.fmt,
+                   c.far, c.resident);
     check("kv_store");
 }
 
@@ -857,17 +919,17 @@ size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys) {
 }
 
 void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
-                      float scale, const SdsaCache& c, float* out, void* stream) {
+                      float scale, const SdsaCache& c, float* out, void* stream, KvFar far) {
     if (rows <= 0) return;
     if (heads > kSdsaMaxHeads) throw std::runtime_error("mistral5 sdsa_attend_rows: too many heads");
     attend_rows_kernel<<<(unsigned) rows, kAttnThreads, 0, (cudaStream_t) stream>>>(q, ld_q, pos, sel, heads, top_k, scale, c.kv,
-                                                                                    kv_stride(c), (int) c.fmt, out, 0);
+                                                                                    kv_stride(c), (int) c.fmt, out, 0, far);
     check("sdsa_attend_rows");
 }
 
 void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
                  float scale, const SdsaCache& c, int64_t max_keys, void* scratch, float* out, void* stream,
-                 const uint8_t* const* row_kv) {
+                 const uint8_t* const* row_kv, KvFar far) {
     if (rows <= 0) return;
     if (heads > kSdsaMaxHeads) throw std::runtime_error("mistral5 sdsa_attend: too many heads");
     const int chunks = attn_chunks(top_k, max_keys);
@@ -879,11 +941,19 @@ void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t
     for (int r0 = 0; r0 < rows; r0 += slice) {
         const int n = std::min(slice, rows - r0);
         bk::launch_pdl(attend_kernel, dim3((unsigned) chunks, (unsigned) n), dim3(kAttnThreads), 0, st, q, ld_q, pos,
-            sel, heads, top_k, scale, c.kv, row_kv, kv_stride(c), (int) c.fmt, chunks, parts, outs, r0);
+            sel, heads, top_k, scale, c.kv, row_kv, kv_stride(c), (int) c.fmt, chunks, parts, outs, r0, far);
         bk::launch_pdl(merge_kernel, dim3((unsigned) heads, (unsigned) n), dim3(kSdsaHeadDim), 0, st, pos, top_k, chunks,
             parts, outs, out, r0);
     }
     check("sdsa_attend");
+}
+
+void sdsa_gather_far(const int32_t* pos, const int32_t* sel, int rows, int top_k, const SdsaCache& c,
+                     const uint8_t* const* row_far, uint8_t* near, void* stream) {
+    if (rows <= 0 || (!c.far && !row_far)) return;
+    gather_far_kernel<<<dim3((unsigned) rows, (unsigned) ((top_k + 7) / 8)), 256, 0, (cudaStream_t) stream>>>(
+        pos, sel, top_k, c.far, row_far, c.resident, (int) kv_row_bytes(c.fmt), near);
+    check("sdsa_gather_far");
 }
 
 }  // namespace basalt::models::mistral5

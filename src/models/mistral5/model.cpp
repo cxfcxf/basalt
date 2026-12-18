@@ -396,16 +396,32 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     if (req.kv_floor != 0) return fail("--kv-pool N|full: the pool holds one conversation of the context and the slots' state; no floor");
     slots_ = std::max(1, req.sessions);
     batch_rows_ = slots_ > 1 ? std::max(kRows, model::batch_window_rows(slots_, drafts_ + 1, kBatchCap)) : 0;
+    // --kv-resident N: each slot keeps the key/value rows of its first N positions on the card and the rest in page-locked
+    // RAM (the indexer keys of every position stay on the card: the indexer reads them all). N at least twice the picks,
+    // so a row that reads all its keys reads them on the card; N at the context or more: all on the card.
+    kv_resident_ = req.kv_resident > 0 && req.kv_resident < want ? req.kv_resident : 0;
+    if (kv_resident_ > 0 && kv_resident_ < 2 * (int64_t) g.top_k)
+        return fail("--kv-resident " + std::to_string(req.kv_resident) + " is below " + std::to_string(2 * g.top_k) +
+                    " (twice the attention's picks)");
     // the KV pool: one conversation of the whole context's cells and every slot's own state (a few allocation granules
     // each beside). The start's placement leaves room for one slot's (continuous.md): the others' map as they run, out of
-    // the expert tier's slots when the card is short (Session::ensure).
-    const uint64_t cells = cell_bytes(g, kv_, mtp_) * (uint64_t) want + (uint64_t) slots_ * (4ull << 20);
+    // the expert tier's slots when the card is short (Session::ensure). With --kv-resident a slot's cells on the card are
+    // its indexer keys and N positions' key/value rows, so every slot can hold the whole context.
+    const uint64_t one = kv_resident_ ? idx_cell_bytes(g, mtp_) * (uint64_t) want + kv_cell_bytes(g, kv_, mtp_) * (uint64_t) kv_resident_
+                                      : cell_bytes(g, kv_, mtp_) * (uint64_t) want;
+    const uint64_t cells = one * (uint64_t) (kv_resident_ ? slots_ : 1) + (uint64_t) slots_ * (4ull << 20);
     kv_pool_.pool.set_budget(cells + (uint64_t) slots_ * slot_bytes(g, mtp_));
-    const uint64_t need = cells + slot_bytes(g, mtp_) + batch_bytes(g, batch_rows_, want) + kModuleRoom;
+    const uint64_t need = one + (uint64_t) slots_ * (4ull << 20) + slot_bytes(g, mtp_) + batch_bytes(g, batch_rows_, want, far_row_bytes()) +
+                          kModuleRoom;
     reserve_mib_ = reserve.mib;
     basalt::log::info("basalt mistral5", "%d slot%s: KV pool %.0f MiB (cells %.0f, a slot's state %.0f), shared scratch %.0f MiB",
                       slots_, slots_ > 1 ? "s" : "", (double) kv_pool_.pool.budget() / 1048576.0, (double) cells / 1048576.0,
-                      (double) slot_bytes(g, mtp_) / 1048576.0, (double) batch_bytes(g, batch_rows_, want) / 1048576.0);
+                      (double) slot_bytes(g, mtp_) / 1048576.0, (double) batch_bytes(g, batch_rows_, want, far_row_bytes()) / 1048576.0);
+    if (kv_resident_)
+        basalt::log::info("basalt mistral5", "kv-resident %lld: a slot keeps %lld positions' key/value rows on the card (%.0f MiB) "
+                          "and up to %lld in page-locked RAM (%.0f MiB at the full context)", (long long) kv_resident_,
+                          (long long) kv_resident_, (double) (kv_cell_bytes(g, kv_, mtp_) * (uint64_t) kv_resident_) / 1048576.0,
+                          (long long) (want - kv_resident_), (double) (kv_cell_bytes(g, kv_, mtp_) * (uint64_t) (want - kv_resident_)) / 1048576.0);
     if (need + (uint64_t) reserve.mib * kMiB > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +
                                                             " MiB, " + std::to_string(free_b >> 20) +
@@ -437,6 +453,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     core::ExpertTierSpec s;
     s.area = "basalt mistral5";
     s.name = "mistral5";
+    s.elastic_decode = req.elastic_decode;   // --elastic-decode: the RAM homes interleaved across the NUMA nodes
     s.n_layers = layers;
     s.n_expert = g.n_expert;
     s.top_k = g.n_used;
