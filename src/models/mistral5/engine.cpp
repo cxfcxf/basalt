@@ -138,6 +138,8 @@ Engine::~Engine() {
         save_profile();
         cudaSetDevice(0);
         cudaStreamSynchronize(s);
+        if (routes_ready)
+            cudaEventDestroy(routes_ready);
         if (gemm.blas)
             cublasDestroy(gemm.blas);
         cudaStreamDestroy(s);
@@ -215,6 +217,7 @@ void Engine::prepare(const model::LoadRequest& req, core::LoadPlan& reads) {
     const uint64_t table_at = table->get("offset")->u64(), after = table_at + table_bytes;
     on(0);
     check(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    check(cudaEventCreateWithFlags(&routes_ready, cudaEventDisableTiming));
     auto* words = a.allocate<uint8_t>(dense.bytes - table_bytes);
     auto* rows_host = a.allocate<uint8_t>(table_bytes, -1);
     embeddings = reinterpret_cast<const B*>(rows_host);
@@ -366,10 +369,10 @@ void Engine::prepare(const model::LoadRequest& req, core::LoadPlan& reads) {
     iq = a.allocate<float>(T * 512);
     ikw = a.allocate<float>(T * 132);
     ik = a.allocate<float>(T * idx_row);
-    tile = std::clamp((16 << 20) / ctx, kWindow, 128);
-    cell_score = a.allocate<float>(size_t(tile) * ctx);
-    key_score = a.allocate<float>(size_t(tile) * 16 * kSelect);
-    cells = a.allocate<int>(size_t(tile) * kSelect);
+    // Reserve enough for a full window at maximum depth. Shorter rows can share the same space in wider tiles.
+    const int rows_at_limit = std::clamp((16 << 20) / ctx, kWindow, 128);
+    score_room = size_t(rows_at_limit) * (ctx + 17 * kSelect);
+    scores = a.allocate<float>(score_room);
     select_bytes = select_scratch_bytes(kWindow);
     select_scratch = a.allocate<uint8_t>(select_bytes);
     hidden = a.allocate<float>((T + 1) * H);
@@ -633,13 +636,19 @@ void Engine::attention(const Layer& l, int T, const Seg* segs, int n_segs) {
                  size_t(pos + n_rows - own.resident) * kv_row, cudaMemcpyHostToDevice, s);
             read.kv = kv_stage;
         }
+        // One index score per visible cell, then 16 heads of attention scores and one selected index per key.
+        static_assert(sizeof(float) == sizeof(int));
+        const int stride = pos + n_rows;
+        const int tile = std::min(128, int(score_room / (stride + 17 * kSelect)));
+        float* key_score = scores + size_t(tile) * stride;
+        auto* cells = reinterpret_cast<int*>(key_score + size_t(tile) * 16 * kSelect);
         for (int r = 0; r < n_rows; r += tile) {
             const int n = std::min(tile, n_rows - r), cell = pos + r;
             const size_t row = size_t(r0 + r);
             const bool pick = cell + n > kSelect;
             if (pick) {
-                score_cells(read, iq + row * 512, ikw + row * 132 + 128, 132, cell_score, ctx, cell, n, s);
-                select_cells(cell_score, ctx, cells, cell, n, select_scratch, select_bytes, s);
+                score_cells(read, iq + row * 512, ikw + row * 132 + 128, 132, scores, stride, cell, n, s);
+                select_cells(scores, stride, cells, cell, n, select_scratch, select_bytes, s);
                 if (spilled && window)
                     gather(own, cells, kv_near, cell, n, s);
             }
@@ -689,10 +698,12 @@ void Engine::pick(const Layer& l, const float* shortcut, int T) {
     project_any(l.router, shortcut, H, routed, E + L, T);
     route(routed, E + L, l.bias, route_out, T, s);
     copy(route_host, route_out, size_t(T) * (L + 2 * K) * sizeof(float), cudaMemcpyDeviceToHost, s);
-    check(cudaStreamSynchronize(s));
+    check(cudaEventRecord(routes_ready, s));
 }
 // Starts the routed experts on the cards and the CPU, beside the layer's own work.
 void Engine::send(const Layer& l, int T) {
+    // The mixer was queued behind the route copy and can run while the host plans the experts.
+    check(cudaEventSynchronize(routes_ready));
     const float* share = route_host + size_t(T) * L;
     const int* id = reinterpret_cast<const int*>(share + size_t(T) * K);
     order.clear();

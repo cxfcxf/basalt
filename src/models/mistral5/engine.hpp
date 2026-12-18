@@ -110,6 +110,7 @@ struct Engine final : model::LoadedModel {
     int ctx = 0, spec = 0, resident = 0;   // resident: the cells of a layer whose keys and values stay on the card
     model::ModelDesc shape = description();
     cudaStream_t s = nullptr;       // the layers' stream
+    cudaEvent_t routes_ready = nullptr;
     Gemm gemm;
     std::array<Layer, kLayers> layers{};
     Drafter mtp;
@@ -149,8 +150,8 @@ struct Engine final : model::LoadedModel {
     float *rows = nullptr, *mixed = nullptr, *routed = nullptr, *joined = nullptr;
     float *route_out = nullptr, *route_host = nullptr, *cpu_sum = nullptr, *cpu_sum_host = nullptr, *peer_sum = nullptr;
     float *hidden = nullptr;        // a chunk's output rows, after the row before it
-    float *iq = nullptr, *ikw = nullptr, *ik = nullptr, *cell_score = nullptr, *key_score = nullptr;
-    int *cells = nullptr, tile = 0;
+    float *iq = nullptr, *ikw = nullptr, *ik = nullptr, *scores = nullptr;
+    size_t score_room = 0;
     void* select_scratch = nullptr;   // a window's long rows' selection over several blocks
     size_t select_bytes = 0;
     std::vector<CpuGroup> cpu_groups;
