@@ -362,11 +362,14 @@ void Engine::prepare(const model::LoadRequest& req, core::LoadPlan& reads) {
         sl.commit.qkv = sl.win_qkv;
         sl.hidden = a.allocate<float>((kWindow + 1) * H);
         sl.logits = a.allocate<float>(size_t(kWindow) * V);
+        sl.cells = std::make_unique<core::PooledKv>();
         for (int b = 0; b < kAttention + (drafts ? 1 : 0); b++) {
             auto& k = sl.banks[size_t(b)];
-            k.kv = a.allocate<uint8_t>(size_t(resident) * kv_row);
+            k.kv = static_cast<uint8_t*>(sl.cells->add(kv_row, resident, err));
+            k.idx = static_cast<uint8_t*>(sl.cells->add(idx_cell, ctx, err));
+            if (!k.kv || !k.idx)
+                throw std::runtime_error("no address range for the attention cells: " + err);
             k.far = resident < ctx ? a.allocate<uint8_t>(size_t(ctx) * kv_row, -1) : nullptr;
-            k.idx = a.allocate<uint8_t>(size_t(ctx) * idx_cell);
             k.resident = resident;
         }
         if (drafts) {
@@ -408,36 +411,43 @@ void Engine::prepare(const model::LoadRequest& req, core::LoadPlan& reads) {
             rank(layer * E + id);
     homes.assign(size_t(kExpertLayers) * E, {});
     counts.assign(homes.size(), 0);
-    size_t at = 0;
-    auto place = [&](int tier, int device, int reserve) {
-        size_t n = ranked.size() - at;
-        if (device >= 0) {
-            size_t free, total;
-            on(device);
-            check(cudaMemGetInfo(&free, &total));
-            const size_t keep = MiB * size_t(reserve);
-            n = std::min(n, (free > keep ? free - keep : 0) / expert_bytes);
-        }
-        auto* to = device < 0 && n ? a.take_region(n * expert_bytes) : a.allocate<uint8_t>(n * expert_bytes, device);
-        // file order, so the reads run forward
-        std::sort(ranked.begin() + long(at), ranked.begin() + long(at + n));
-        for (size_t i = 0; i < n; i++) {
-            const int id = ranked[at + i];
-            homes[size_t(id)] = {int8_t(tier), to + i * expert_bytes};
-            load(packed.offset + size_t(id) * expert_bytes, expert_bytes, to + i * expert_bytes, device);
-        }
-        placed[size_t(tier)] = int(n);
-        at += n;
+    auto room = [&](int device, size_t keep) {
+        size_t free, total;
+        on(device);
+        check(cudaMemGetInfo(&free, &total));
+        return (free > keep ? free - keep : 0) / expert_bytes;
     };
-    if (dual)
-        place(1, 1, std::max(400, req.peer_reserve_mib));
-    place(0, 0, std::max(700, req.vram_reserve_mib));
-    place(2, -1, 0);
-    if (placed[2]) {
-        const auto n = kernels::cpu::start_pool_workers(req.pool_workers, req.pool_affinity_given, req.pool_affinity);
-        cpu = std::make_unique<CpuExperts>(n.workers);
+    // the second card's share stays where it is; the rest is in RAM, the main card copying the most used of it
+    size_t at = 0;
+    if (dual) {
+        const size_t n = std::min(ranked.size(), room(1, MiB * size_t(std::max(400, req.peer_reserve_mib))));
+        auto* to = a.allocate<uint8_t>(n * expert_bytes, 1);
+        std::sort(ranked.begin(), ranked.begin() + long(n));   // file order, so the reads run forward
+        for (size_t i = 0; i < n; i++) {
+            homes[size_t(ranked[i])] = {1, to + i * expert_bytes, nullptr};
+            load(packed.offset + size_t(ranked[i]) * expert_bytes, expert_bytes, to + i * expert_bytes, 1);
+        }
+        placed[1] = int(n);
+        at = n;
     }
+    copy_order.assign(ranked.begin() + long(at), ranked.end());
+    std::vector<int> by_file = copy_order;
+    std::sort(by_file.begin(), by_file.end());
+    auto* ram = by_file.empty() ? nullptr : a.take_region(by_file.size() * expert_bytes);
+    for (size_t i = 0; i < by_file.size(); i++) {
+        const int id = by_file[i];
+        homes[size_t(id)] = {2, ram + i * expert_bytes, ram + i * expert_bytes};
+        load(packed.offset + size_t(id) * expert_bytes, expert_bytes, ram + i * expert_bytes, -1);
+    }
+    keep_free = MiB * size_t(std::max(700, req.vram_reserve_mib));
+    pool.pool.set_budget(UINT64_MAX);
+    const size_t most = std::min(copy_order.size(), room(0, keep_free)) / copy_step * copy_step;
+    if (most && !copies.open(most * expert_bytes, err, 1))
+        throw std::runtime_error("no address range for the expert copies: " + err);
+    const auto n = kernels::cpu::start_pool_workers(req.pool_workers, req.pool_affinity_given, req.pool_affinity);
+    cpu = std::make_unique<CpuExperts>(n.workers);
     on(0);
+    placed[2] = int(copy_order.size());
     log::info("basalt mistral5", "experts main=%d peer=%d ram=%d (%zu by profile), context=%d, slots=%zu, spec=%d", placed[0],
               placed[1], placed[2], listed, ctx, slots.size(), drafts ? spec : 0);
     if (resident < ctx)
@@ -455,6 +465,12 @@ model::Result Engine::attach(const model::LoadRequest&, std::vector<std::unique_
             at = &sl;
             reset();
         }
+        uint64_t first = 0;   // room for every slot's first cells, so a conversation's start sends no copy back
+        for (auto& sl : slots)
+            first += sl.cells->least_backing();
+        refill(first);
+        copies_full = copied;
+        log::info("basalt mistral5", "the main card copies %d experts; a conversation's cells take their room as it grows", placed[0]);
         check(cudaGetLastError());
         check(cudaStreamSynchronize(s));
         for (auto& sl : slots)
@@ -463,6 +479,68 @@ model::Result Engine::attach(const model::LoadRequest&, std::vector<std::unique_
     } catch (const std::exception& e) {
         return {model::Status::Error, e.what()};
     }
+}
+void Engine::set_copies(size_t n) {
+    check(cudaStreamSynchronize(s));
+    check(cudaStreamSynchronize(main.s));
+    for (size_t i = n; i < copied; i++) {
+        auto& h = homes[size_t(copy_order[i])];
+        h = {2, h.ram, h.ram};
+    }
+    if (n < copied) {
+        copied = n;
+        copies.trim(n * expert_bytes);
+    }
+    std::string err;
+    for (; copied < n; copied += copy_step) {
+        if (!copies.ensure((copied + copy_step) * expert_bytes, keep_free, err, s))
+            break;
+        for (size_t i = copied; i < copied + copy_step; i++) {
+            uint8_t* to = copies.data() + i * expert_bytes;
+            copy(to, homes[size_t(copy_order[i])].ram, expert_bytes, cudaMemcpyHostToDevice, s);
+        }
+        check(cudaStreamSynchronize(s));
+        for (size_t i = copied; i < copied + copy_step; i++)
+            homes[size_t(copy_order[i])] = {0, copies.data() + i * expert_bytes, homes[size_t(copy_order[i])].ram};
+    }
+    if (placed[0] && int(copied) != placed[0])
+        log::info("basalt mistral5", "the main card copies %zu experts (%+d)", copied, int(copied) - placed[0]);
+    placed[0] = int(copied);
+    placed[2] = int(copy_order.size() - copied);
+}
+void Engine::refill(uint64_t spare) {
+    size_t free, total;
+    on(0);
+    check(cudaMemGetInfo(&free, &total));
+    const uint64_t keep = keep_free + spare;
+    const size_t more = free > keep ? (free - keep) / (copy_step * expert_bytes) * copy_step : 0;
+    const size_t n = std::min(copies.capacity() / expert_bytes / copy_step * copy_step, copied + more);
+    if (n > copied)
+        set_copies(n);
+}
+model::Result Engine::back(Slot& sl, int64_t positions) {
+    positions = std::min<int64_t>(positions, ctx);
+    if (positions <= sl.cells->backed())
+        return {};
+    on(0);
+    const uint64_t grow = sl.cells->growth(positions);
+    size_t free, total;
+    check(cudaMemGetInfo(&free, &total));
+    if (free < grow + keep_free && copied) {
+        const size_t short_by = (grow + keep_free - free + expert_bytes - 1) / expert_bytes;
+        const size_t drop = std::min(copied, (short_by + copy_step - 1) / copy_step * copy_step);
+        set_copies(copied - drop);
+    }
+    bool refused = false;
+    std::string err;
+    if (!sl.cells->back(positions, pool, s, refused, err, keep_free))
+        return {refused || sl.cells->out_of_memory() ? model::Status::Refused : model::Status::Error,
+                "mistral5: the card has no room for the cells of " + std::to_string(positions) + " positions: " + err};
+    return {};
+}
+void Engine::trim(Slot& sl, int64_t positions) {
+    on(0);
+    sl.cells->trim(positions, pool);
 }
 std::string Engine::gpu_report(int card) const {
     return card < 2 ? std::to_string(placed[size_t(card)]) + " experts" : std::string();

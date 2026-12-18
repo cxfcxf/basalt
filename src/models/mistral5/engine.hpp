@@ -2,6 +2,7 @@
 #pragma once
 #include "cpu_experts.hpp"
 #include "ops.hpp"
+#include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/adapter.hpp"
 #include <array>
 #include <memory>
@@ -74,6 +75,7 @@ struct Slot {
     float* hidden = nullptr;        // the trunk's normed output: the row before the window, then the window's
     float *logits = nullptr, *draft_state = nullptr, *draft_logits = nullptr;
     std::array<Bank, kAttention + 1> banks{};   // the trunk's attention layers, then the drafter's
+    std::unique_ptr<core::PooledKv> cells;      // the banks' memory on the card, backed as the conversation grows
     Commit commit{};
 };
 
@@ -103,6 +105,20 @@ struct Engine final : model::LoadedModel {
         const uint8_t* ram = nullptr;
     };
     std::vector<Home> homes;
+    // The main card's experts are copies of RAM-held ones, the most used first, made and given back `copy_step` at a time:
+    // a conversation's cells take their room when the card has no other, and they come back when the cells go.
+    static constexpr size_t copy_step = 16;
+    core::ElasticArray copies;
+    std::vector<int> copy_order;    // the experts the main card may copy, most used first
+    size_t copied = 0, copies_full = 0;   // copies_full: what the card held at the start, beside every slot's first cells
+    uint64_t keep_free = 0;         // the main card's VRAM no cell or copy takes
+    core::SharedKvPool pool;
+    /// The slot's cells of `positions` positions backed, copies given back for them if the card is short.
+    model::Result back(Slot&, int64_t positions);
+    void trim(Slot&, int64_t positions);
+    /// Copies made again while the main card has room for them beside `spare` bytes.
+    void refill(uint64_t spare);
+    void set_copies(size_t n);
     std::vector<uint64_t> counts;   // routed rows per expert since the start
     std::array<int, 3> placed{};
     model::ModelSession::ExpertCounts served;

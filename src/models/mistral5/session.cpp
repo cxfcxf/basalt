@@ -49,10 +49,36 @@ public:
         return v;
     }
 
+    Result kv_back(int64_t positions) override {
+        return run([&]() -> Result { return e_.back(slot_, positions); });
+    }
+    void kv_trim(int64_t positions) override {
+        run([&]() -> Result {
+            e_.trim(slot_, positions);
+            return {};
+        });
+    }
+    /// The copies a conversation's cells sent back want their room: idle conversations leave the card for them.
+    uint64_t kv_room_wanted(int64_t) override {
+        return e_.copied < e_.copies_full ? uint64_t(e_.copies_full - e_.copied) * expert_bytes : 0;
+    }
+    void kv_room_take() override {
+        run([&]() -> Result {
+            e_.refill(0);
+            return {};
+        });
+    }
+    std::string kv_pool_line() const override {
+        return "cells " + std::to_string(slot_.cells->cell_backing() >> 20) + " MiB, the main card copies " +
+               std::to_string(e_.placed[0]) + " experts";
+    }
+
     Result prefill_chunk(const PrefillRequest& r) override {
         return run([&]() -> Result {
             if (r.n_images)
                 return {Status::Refused, "Nano reads text only"};
+            if (auto b = e_.back(slot_, r.pos + r.n_tokens); b.status != Status::Ok)
+                return b;
             move_to(r.pos);
             // a chunk's rows go through the engine's buffer, which starts from the slot's row before them
             float* chunk = e_.hidden;
@@ -80,6 +106,8 @@ public:
             const int T = r.n_tokens;
             if (T < 1 || T > kWindow)
                 return {Status::Error, "a Nano window holds 1 to 8 rows"};
+            if (auto b = e_.back(slot_, r.pos + T); b.status != Status::Ok)
+                return b;
             move_to(r.pos);
             e_.trunk(r.tokens, T, cursor_, false, slot_.hidden);
             rows_ = T;
@@ -119,6 +147,8 @@ public:
         return run([&]() -> Result {
             if (!e_.drafts)
                 return {Status::NotImplemented, "started without the drafter"};
+            if (auto b = e_.back(slot_, pos + e_.spec); b.status != Status::Ok)
+                return b;
             move_to(pos);
             want_ = int(std::min<int64_t>({n, e_.spec - 1, e_.ctx - pos - 1}));
             if (want_ <= 0)
@@ -249,6 +279,8 @@ public:
                 return {};
             if (kv.size() != banks())
                 return {Status::Error, "a parked conversation has other caches"};
+            if (auto b = e_.back(slot_, positions); b.status != Status::Ok)
+                return b;
             check(cudaStreamSynchronize(e_.s));
             for (size_t l = 0; l < banks(); l++) {
                 const auto& c = kv[l];
