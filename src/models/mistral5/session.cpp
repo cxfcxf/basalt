@@ -32,7 +32,9 @@ public:
         host_ = e_.a.allocate<int>(2 * kWindow, -1);
     }
 
-    int prefill_window_rows() const override { return 0; }
+    // Prompt and decode share the engine's scratch. Give running slots turns between committed chunks only.
+    int prefill_window_rows() const override { return e_.slots.size() > 1 ? kChunk : 0; }
+    int prefill_beside_rows() const override { return kChunk + 1; }
     int batch_rows() const override { return e_.batch_cap; }
     int max_window() const override { return e_.spec; }
     int max_verify_window() const override { return kWindow; }
