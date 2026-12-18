@@ -157,7 +157,43 @@ __global__ void gather(const int* slots, const float* out, int lo, int hi, float
     }
     sum[size_t(t) * L + i] = s;
 }
+// A warp copies one MXFP8 group of four scale bytes followed by 128 E4M3 values.
+__global__ void split8(const unsigned* src, unsigned* codes, unsigned* scales, size_t groups) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x, g = i / 32;
+    if (g >= groups) return;
+    codes[i] = src[g * 33 + 1 + i % 32];
+    if (i % 32 == 0) scales[g] = src[g * 33];
+}
+
+// Each up or down matrix has one scale and 16 bytes per 32 weights. The file pairs j with
+// j + 16. Both the CPU and GPU products expect adjacent nibbles and scales after the codes.
+__global__ void split4(const uint8_t* src, uint8_t* dst) {
+    constexpr size_t groups = size_t(L) * I / 32;
+    const size_t b = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t mat = b / groups, j = b % groups;
+    const uint8_t* p = src + b * 17;
+    uint8_t* q = dst + mat * (expert_bytes / 2);
+    q[groups * 16 + j] = p[0];
+    uint4 out{};
+    auto* bytes = reinterpret_cast<uint8_t*>(&out);
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+        const unsigned a = p[1 + 2 * i], b1 = p[2 + 2 * i];
+        bytes[i] = uint8_t((a & 15) | (b1 << 4));
+        bytes[i + 8] = uint8_t((a >> 4) | (b1 & 240));
+    }
+    reinterpret_cast<uint4*>(q)[j] = out;
+}
 } // namespace
+
+void split_mx8(const uint8_t* src, uint8_t* codes, uint8_t* scales, size_t groups, cudaStream_t s) {
+    split8<<<unsigned((groups + 7) / 8), 256, 0, s>>>(reinterpret_cast<const unsigned*>(src),
+            reinterpret_cast<unsigned*>(codes), reinterpret_cast<unsigned*>(scales), groups);
+}
+void split_mx4(const uint8_t* src, uint8_t* dst, int experts, cudaStream_t s) {
+    static_assert((L * I / 32) % 256 == 0);
+    split4<<<unsigned(2 * experts * (L * I / 32 / 256)), 256, 0, s>>>(src, dst);
+}
 void expert_input(const float* x, uint16_t* y, float* scale, int T, cudaStream_t s) {
     to_half<<<T, 256, 0, s>>>(x, reinterpret_cast<half*>(y), scale);
 }

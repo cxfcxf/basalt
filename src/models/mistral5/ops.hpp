@@ -109,6 +109,9 @@ void gather(Bank, const int* cells, uint8_t* near, int pos, int T, cudaStream_t)
 void attend(Bank, const float* q, int ldq, const int* cells, float* score, float* y, int pos, int T, cudaStream_t,
             const uint8_t* near = nullptr);
 /// The head in 4 bits (per 32 columns one BF16 scale), for drafts only.
-void head4_pack(const B* head, uint8_t* codes, B* scales, int row0, int rows, cudaStream_t);
+void pack_head_tile(const Mat& m, uint8_t* codes, B* scales, B* tmp, cudaStream_t);
+/// Published pack layouts to the execution kernels' planes. The source and destinations are disjoint.
+void split_mx8(const uint8_t* src, uint8_t* codes, uint8_t* scales, size_t groups, cudaStream_t);
+void split_mx4(const uint8_t* src, uint8_t* dst, int experts, cudaStream_t);
 void head4(const uint8_t* codes, const B* scales, const float* x, float* logits, cudaStream_t);
 } // namespace basalt::models::mistral5

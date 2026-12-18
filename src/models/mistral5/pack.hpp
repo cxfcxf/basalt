@@ -1,5 +1,5 @@
 // src/models/mistral5/pack.hpp - what the image encoder (vision.cpp) reads of a pack: the encoder's geometry and its tensors
-// in the pack's vision/mmproj section, by name.
+// by name, either in the dense section or in a separate vision/mmproj section.
 #pragma once
 
 #include <cstdint>

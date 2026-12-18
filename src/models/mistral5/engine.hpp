@@ -10,6 +10,8 @@
 #include <string>
 #include <vector>
 
+namespace basalt::core { class ModelFile; }
+
 namespace basalt::models::mistral5 {
 constexpr int kLayers = 40, kRecurrent = 32, kAttention = 8, kRouted = 28;   // the trunk's blocks
 constexpr int kExpertLayers = kRouted + 1;                                  // and the drafter's
@@ -53,7 +55,7 @@ struct Layer {
     Wide att{}, ff{}, sc{};
     bool recurrent = false;
     int index = 0;                  // among the recurrent or the attention layers
-    Mat qkv, o, iq, ikw, router, up, w1, w2;
+    Mat qkv, ab, o, iq, ikw, router, up, w1, w2;
     const B *cq = nullptr, *ck = nullptr, *cv = nullptr;
     Gates g{};
     const B *qn = nullptr, *qb = nullptr, *kn = nullptr, *kb = nullptr;
@@ -116,6 +118,7 @@ struct Engine final : model::LoadedModel {
     Drafter mtp;
     Wide last{};
     Mat head;
+    std::vector<Mat> mx8_planes;   // published block matrices to split once after the load
     const B* embeddings = nullptr;  // in host memory
 
     // homes of the experts: the card that holds it (2: RAM) and where
@@ -165,6 +168,9 @@ struct Engine final : model::LoadedModel {
     model::Result attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>&) override;
     std::string gpu_report(int card) const override;
     void prepare(const model::LoadRequest&, core::LoadPlan&);
+    void legacy_dense(const core::ModelFile&, core::LoadPlan&, Commit&);
+    void published_dense(const core::ModelFile&, core::LoadPlan&, Commit&, bool vision);
+    void unpack_published();
     /// The slot's state as a new conversation's.
     void reset();
     const Bank& bank(const Layer& l) const { return at->banks[size_t(l.index)]; }

@@ -38,6 +38,19 @@ void wait_for(cudaStream_t s, cudaStream_t other) {
     check(cudaStreamWaitEvent(s, e, 0));
     check(cudaEventDestroy(e));
 }
+void load(core::LoadPlan& reads, int fd, uint64_t off, uint64_t bytes, void* to, int dev) {
+    core::LoadItem it;
+    it.file = fd;
+    it.off = off;
+    it.bytes = bytes;
+    if (dev < 0)
+        it.host = static_cast<uint8_t*>(to);
+    else {
+        it.device = dev;
+        it.dev = to;
+    }
+    reads.add(it);
+}
 } // namespace
 
 void check(cudaError_t e) {
@@ -156,58 +169,10 @@ model::Result Engine::plan(const model::LoadRequest& req, core::LoadPlan& reads,
     }
 }
 
-void Engine::prepare(const model::LoadRequest& req, core::LoadPlan& reads) {
-    std::string err;
-    core::ModelFile file;
-    if (req.paths.size() != 1 || !file.open(req.paths.front(), err) || !file.load_meta(err))
-        throw std::runtime_error("expected one Nano pack " + err);
-    const auto dense = file.range("gguf"), packed = file.range("experts");
+void Engine::legacy_dense(const core::ModelFile& file, core::LoadPlan& reads, Commit& gates) {
+    const auto dense = file.range("gguf");
     const auto* ts = file.meta().get("tensors");
-    if (!ts || dense.empty() || packed.bytes != expert_bytes * E * kExpertLayers)
-        throw std::runtime_error("missing or incompatible model sections: convert the checkpoint again");
-    if (req.max_context > shape.context_length || req.spec > kWindow)
-        throw std::runtime_error("runs --spec 0 to 8, within the model's context");
-    if (req.vision) {
-        // the image encoder's weights stay in host memory; an encode streams them through the main card
-        const auto* vt = file.meta().get("vision_tensors");
-        const auto* cfg = file.meta().get("hf_config");
-        const auto* ve = cfg ? cfg->get("vision_encoder") : nullptr;
-        const auto section = file.range("vision/mmproj");
-        if (!vt || !ve || section.empty())
-            throw std::runtime_error("this pack has no image encoder: convert the checkpoint again");
-        Pack p;
-        auto num = [&](const char* k) { return ve->get(k)->num(); };
-        p.geo = {H, float(cfg->get("norm_eps")->num()), int(num("num_hidden_layers")), int(num("hidden_size")),
-                 int(num("intermediate_size")), int(num("num_attention_heads")), int(num("patch_size")),
-                 int(num("max_image_size")), int(num("spatial_merge_size")), float(num("rope_theta"))};
-        img_token = int(num("image_token_id"));
-        img_break = int(num("image_break_token_id"));
-        img_end = int(num("image_end_token_id"));
-        for (const auto& [name, t] : vt->members)
-            p.tensors[name] = {int(t.get("type_id")->u64()), section.offset + t.get("offset")->u64(), t.get("bytes")->u64()};
-        vision_path = section.path;
-        vision_pack = std::make_unique<Pack>(std::move(p));
-        encoder = std::make_unique<ImageEncoder>();
-    }
-    ctx = req.max_context > 0 ? int(req.max_context) : 8192;
-    resident = req.kv_resident > 0 ? int(std::clamp<int64_t>(req.kv_resident, kSelect, ctx)) : ctx;
-    spec = std::max(req.spec, 1);
-    drafts = req.draft && req.spec > 1;
-    dual = req.gpus.cards.size() == 2;
     const int fd = reads.file(file.path());
-    auto load = [&](uint64_t off, uint64_t bytes, void* to, int dev) {
-        core::LoadItem it;
-        it.file = fd;
-        it.off = off;
-        it.bytes = bytes;
-        if (dev < 0)
-            it.host = static_cast<uint8_t*>(to);
-        else {
-            it.device = dev;
-            it.dev = to;
-        }
-        reads.add(it);
-    };
 
     // The dense weights, the embedding table apart: a row of it is read per token, from host memory.
     const auto* table = ts->get("tok_embeddings.weight");
@@ -215,17 +180,14 @@ void Engine::prepare(const model::LoadRequest& req, core::LoadPlan& reads) {
     if (!table || table->get("bytes")->u64() != table_bytes)
         throw std::runtime_error("bad tensor tok_embeddings.weight");
     const uint64_t table_at = table->get("offset")->u64(), after = table_at + table_bytes;
-    on(0);
-    check(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
-    check(cudaEventCreateWithFlags(&routes_ready, cudaEventDisableTiming));
     auto* words = a.allocate<uint8_t>(dense.bytes - table_bytes);
     auto* rows_host = a.allocate<uint8_t>(table_bytes, -1);
     embeddings = reinterpret_cast<const B*>(rows_host);
-    load(dense.offset + table_at, table_bytes, rows_host, -1);
+    load(reads, fd, dense.offset + table_at, table_bytes, rows_host, -1);
     if (table_at)
-        load(dense.offset, table_at, words, 0);
+        load(reads, fd, dense.offset, table_at, words, 0);
     if (after < dense.bytes)
-        load(dense.offset + after, dense.bytes - after, words + table_at, 0);
+        load(reads, fd, dense.offset + after, dense.bytes - after, words + table_at, 0);
 
     auto find = [&](const std::string& name, const char* type, size_t bytes) -> const uint8_t* {
         const auto* t = ts->get(name);
@@ -282,7 +244,6 @@ void Engine::prepare(const model::LoadRequest& req, core::LoadPlan& reads) {
     };
     head = mat("output", V, H);
     last = {vec("wide_residual_readout.read_logit", 3), vec("norm.weight", H), nullptr, nullptr};
-    Commit gates{};
     int g = 0, m = 0, e = 0;
     for (int i = 0; i < kLayers; i++) {
         auto& l = layers[size_t(i)];
@@ -343,6 +304,57 @@ void Engine::prepare(const model::LoadRequest& req, core::LoadPlan& reads) {
         mtp.head = a.allocate<uint8_t>(size_t(V) * H / 2);
         mtp.head_scale = a.allocate<B>(size_t(V) * H / 32);
     }
+}
+
+void Engine::prepare(const model::LoadRequest& req, core::LoadPlan& reads) {
+    std::string err;
+    core::ModelFile file;
+    if (req.paths.size() != 1 || !file.open(req.paths.front(), err) || !file.load_meta(err))
+        throw std::runtime_error("expected one Nano pack " + err);
+    const auto dense = file.range("gguf"), packed = file.range("experts");
+    const auto* ts = file.meta().get("tensors");
+    if (!ts || dense.empty() || packed.bytes != expert_bytes * E * kExpertLayers)
+        throw std::runtime_error("missing or incompatible Nano model sections");
+    if (req.max_context > shape.context_length || req.spec > kWindow)
+        throw std::runtime_error("runs --spec 0 to 8, within the model's context");
+    const bool published = file.find("experts.layout") != nullptr;
+    if (req.vision && !published) {
+        // the image encoder's weights stay in host memory; an encode streams them through the main card
+        const auto* vt = file.meta().get("vision_tensors");
+        const auto* cfg = file.meta().get("hf_config");
+        const auto* ve = cfg ? cfg->get("vision_encoder") : nullptr;
+        const auto section = file.range("vision/mmproj");
+        if (!vt || !ve || section.empty())
+            throw std::runtime_error("this pack has no image encoder: convert the checkpoint again");
+        Pack p;
+        auto num = [&](const char* k) { return ve->get(k)->num(); };
+        p.geo = {H, float(cfg->get("norm_eps")->num()), int(num("num_hidden_layers")), int(num("hidden_size")),
+                 int(num("intermediate_size")), int(num("num_attention_heads")), int(num("patch_size")),
+                 int(num("max_image_size")), int(num("spatial_merge_size")), float(num("rope_theta"))};
+        img_token = int(num("image_token_id"));
+        img_break = int(num("image_break_token_id"));
+        img_end = int(num("image_end_token_id"));
+        for (const auto& [name, t] : vt->members)
+            p.tensors[name] = {int(t.get("type_id")->u64()), section.offset + t.get("offset")->u64(), t.get("bytes")->u64()};
+        vision_path = section.path;
+        vision_pack = std::make_unique<Pack>(std::move(p));
+        encoder = std::make_unique<ImageEncoder>();
+    }
+    ctx = req.max_context > 0 ? int(req.max_context) : 8192;
+    resident = req.kv_resident > 0 ? int(std::clamp<int64_t>(req.kv_resident, kSelect, ctx)) : ctx;
+    spec = std::max(req.spec, 1);
+    drafts = req.draft && req.spec > 1;
+    dual = req.gpus.cards.size() == 2;
+    const int fd = reads.file(file.path());
+
+    on(0);
+    check(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    check(cudaEventCreateWithFlags(&routes_ready, cudaEventDisableTiming));
+    Commit gates{};
+    if (published)
+        published_dense(file, reads, gates, req.vision);
+    else
+        legacy_dense(file, reads, gates);
 
     // Buffers of a chunk
     const size_t T = kChunk;
@@ -454,11 +466,11 @@ void Engine::prepare(const model::LoadRequest& req, core::LoadPlan& reads) {
     size_t at = 0;
     if (dual) {
         const size_t n = std::min(ranked.size(), room(1, MiB * size_t(std::max(400, req.peer_reserve_mib))));
-        auto* to = a.allocate<uint8_t>(n * expert_bytes, 1);
+        auto* to = peer.weights = a.allocate<uint8_t>(n * expert_bytes, 1);
         std::sort(ranked.begin(), ranked.begin() + long(n));   // file order, so the reads run forward
         for (size_t i = 0; i < n; i++) {
             homes[size_t(ranked[i])] = {1, to + i * expert_bytes, nullptr};
-            load(packed.offset + size_t(ranked[i]) * expert_bytes, expert_bytes, to + i * expert_bytes, 1);
+            load(reads, fd, packed.offset + size_t(ranked[i]) * expert_bytes, expert_bytes, to + i * expert_bytes, 1);
         }
         placed[1] = int(n);
         at = n;
@@ -466,11 +478,11 @@ void Engine::prepare(const model::LoadRequest& req, core::LoadPlan& reads) {
     copy_order.assign(ranked.begin() + long(at), ranked.end());
     std::vector<int> by_file = copy_order;
     std::sort(by_file.begin(), by_file.end());
-    auto* ram = by_file.empty() ? nullptr : a.take_region(by_file.size() * expert_bytes);
+    auto* ram = main.weights = by_file.empty() ? nullptr : a.take_region(by_file.size() * expert_bytes);
     for (size_t i = 0; i < by_file.size(); i++) {
         const int id = by_file[i];
         homes[size_t(id)] = {2, ram + i * expert_bytes, ram + i * expert_bytes};
-        load(packed.offset + size_t(id) * expert_bytes, expert_bytes, ram + i * expert_bytes, -1);
+        load(reads, fd, packed.offset + size_t(id) * expert_bytes, expert_bytes, ram + i * expert_bytes, -1);
     }
     keep_free = MiB * size_t(std::max(700, req.vram_reserve_mib));
     pool.pool.set_budget(UINT64_MAX);
@@ -491,9 +503,15 @@ void Engine::prepare(const model::LoadRequest& req, core::LoadPlan& reads) {
 model::Result Engine::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     try {
         on(0);
-        if (drafts)
-            for (int r = 0; r < V; r += 8192)
-                head4_pack(static_cast<const B*>(head.w), mtp.head, mtp.head_scale, r, 8192, s);
+        if (!mx8_planes.empty())
+            unpack_published();
+        if (drafts) {
+            constexpr int tile = int(Gemm::weight_values / H);
+            for (int r = 0; r < V; r += tile) {
+                const size_t pos = size_t(r) * H;
+                pack_head_tile(head.slice(r, std::min(tile, V - r)), mtp.head + pos / 2, mtp.head_scale + pos / 32, gemm.w, s);
+            }
+        }
         for (auto& sl : slots) {
             at = &sl;
             reset();
@@ -673,6 +691,7 @@ void Engine::mix(const Layer& l, int T, const Seg* segs, int n_segs, bool keep) 
         float* now = rows + 3 * size_t(gdp_row);
         copy(rows, win, before, cudaMemcpyDeviceToDevice, s);
         project_rows(l.qkv, x, H, now, gdp_row, T);
+        if (l.ab.w) project_rows(l.ab, x, H, now + l.qkv.rows, gdp_row, T);
         copy(win, rows + size_t(T) * gdp_row, before, cudaMemcpyDeviceToDevice, s);
         conv(l.cq, l.ck, l.cv, rows, feed, T, s);
         recur(l.g, state, feed, now + gdp_width, mixed, true, T, s);
@@ -680,6 +699,7 @@ void Engine::mix(const Layer& l, int T, const Seg* segs, int n_segs, bool keep) 
     } else {
         // every row's projection at once; each slot's rows then run on its own convolution rows and state
         project_window(l.qkv, x, H, rows, gdp_row, T);
+        if (l.ab.w) project_window(l.ab, x, H, rows + l.qkv.rows, gdp_row, T);
         for (int g = 0; g < n_segs; g++) {
             const Seg& sg = segs[g];
             Slot& sl = *sg.slot;

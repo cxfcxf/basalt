@@ -990,9 +990,9 @@ void attend(Bank m, const float* q, int ldq, const int* cells, float* score, flo
     shares<<<dim3(16, T), 256, 0, s>>>(score, pos);
     pool<<<T, 256, 0, s>>>(m, cells, score, y, pos, near);
 }
-void head4_pack(const B* head, uint8_t* codes, B* scales, int row0, int rows, cudaStream_t s) {
-    const size_t at = size_t(row0) * (H / 32);
-    pack4<<<unsigned(size_t(rows) * (H / 32) / 8), 256, 0, s>>>(head + at * 32, codes + at * 16, scales + at);
+void pack_head_tile(const Mat& m, uint8_t* codes, B* scales, B* tmp, cudaStream_t s) {
+    if (m.scale) widen_fp8<<<m.rows * (H / 512), 256, 0, s>>>(static_cast<const uint8_t*>(m.w), m.scale, tmp, size_t(m.rows) * H);
+    pack4<<<m.rows * (H / 256), 256, 0, s>>>(m.scale ? tmp : static_cast<const B*>(m.w), codes, scales);
 }
 void head4(const uint8_t* codes, const B* scales, const float* x, float* logits, cudaStream_t s) {
     dot4<<<V / 4, 128, 0, s>>>(codes, scales, x, logits);

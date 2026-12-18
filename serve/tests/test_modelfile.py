@@ -125,6 +125,19 @@ class Peer(Tmp):
         self.assertIn("--vision-external", cfg["args"])     # the sidecar's embeddings; the engine encodes nothing
         self.assertNotIn("--vision", cfg["args"])
 
+    def test_inline_vision_without_a_sidecar(self):
+        meta = {"gguf_kv": {"general.architecture": "mistral5"}, "tensors": {"v.patch_embd": {}, "v.adapter_out": {}}}
+        spec = modelfile.ModelSpec(self.build(meta=meta), vision="dynamic")
+        cfg = modelfile.model_config(spec, str(self.engine_bin))
+        self.assertIn("--vision", cfg["args"])
+        self.assertEqual(cfg["vision"]["mode"], "dynamic")
+
+    def test_incomplete_inline_vision(self):
+        meta = {"gguf_kv": {"general.architecture": "mistral5"}, "tensors": {"v.patch_embd": {}}}
+        spec = modelfile.ModelSpec(self.build(meta=meta), vision="dynamic")
+        with self.assertRaisesRegex(ValueError, "no vision projector"):
+            modelfile.model_config(spec, str(self.engine_bin))
+
     def test_a_spec_alias_names_the_model(self):
         cfg = modelfile.model_config(modelfile.ModelSpec(self.build(), alias="mine"), str(self.engine_bin))
         self.assertEqual(cfg["model_name"], "mine")

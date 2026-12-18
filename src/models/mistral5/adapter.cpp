@@ -49,7 +49,7 @@ public:
         core::ModelFile file;
         std::string err;
         const auto* ts = !o.model.empty() && file.open(o.model, err) && file.load_meta(err) ? file.meta().get("tensors") : nullptr;
-        const bool drafter = ts && ts->get("mtp_linear.weight");
+        const bool drafter = ts && (ts->get("mtp_linear.weight") || ts->get("mtp.eh_proj"));
         if (!o.spec_given)
             o.spec = drafter || o.suffix_draft > 0 ? kWindow : 0;
         if (o.spec > kWindow) {
