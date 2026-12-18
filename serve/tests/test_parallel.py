@@ -246,6 +246,8 @@ while True:
                 log.write(f"YIELD {given[0]} {given[1]}\n"); log.flush()
             if slot is not None:
                 held_slot[slot] = [int(x) for x in ids][:given[1]]     # the part read so far stays in the slot
+                if s0:
+                    sstore[slot] = held_slot[slot]
             print(f"YIELDED {given[0]} {given[1]}", flush=True)
             print(f"DONE 0 {len(ids)} 5.0 0.0 cancel 0 0 0", flush=True)
             if bslot is not None:
@@ -660,6 +662,31 @@ class ParallelService(ParallelCase):
         yields = [x for x in self.log.read_text().splitlines() if x.startswith("YIELD ")]
         self.assertGreaterEqual(len(yields), 1)
         self.assertLessEqual(len(yields), ProcessEngine.YIELDS_MAX, yields)
+        self.assertFalse(any(self.engine.slot_busy))
+
+    def test_progress_allows_later_short_arrivals(self):
+        """A resumable text grid keeps admitting short prompts while the long read advances."""
+        self.start(3, continuous=True, slot_cache=True, slot0_solo=True, ready=1000000)
+        self.engine.info["prefill_turn_rows"] = 4096
+        out = []
+        t = threading.Thread(target=lambda: out.append(self.chat("long " * 100000, max_tokens=16)))
+        t.start()
+        try:
+            for i in range(ProcessEngine.YIELDS_MAX + 1):
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    lines = self.log.read_text().splitlines() if self.log.exists() else []
+                    if sum(x.startswith("BGEN ") and int(x.split()[2]) > 4096 for x in lines) > i:
+                        break
+                    time.sleep(0.01)
+                self.assertTrue(t.is_alive())
+                self.assertEqual(self.chat(f"brief {i}", max_tokens=16)["choices"][0]["message"]["content"], "ok, done.")
+        finally:
+            t.join(30)
+        self.assertEqual(len(out), 1)
+        positions = [int(x.split()[2]) for x in self.log.read_text().splitlines() if x.startswith("YIELD ")]
+        self.assertGreater(len(positions), ProcessEngine.YIELDS_MAX, positions)
+        self.assertGreater(positions[-1], max(positions[:-1]))
         self.assertFalse(any(self.engine.slot_busy))
 
     def test_a_request_waiting_for_a_slot_leaves_the_control_lines(self):

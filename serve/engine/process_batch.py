@@ -117,7 +117,7 @@ class EngineBatch:
         phase = "none"            # solo -> admit -> slot; "none" once the engine is done with it
         stop_sent = False
         place = self.admission.arrive()   # this request's place in the line for KV room
-        yields, solo_again = 0, 0
+        yields, solo_again, yielded_at = 0, 0, 0
         carry = [0, 0, 0]         # draft counts (accepted, offered) and windows of the runs before the current one
         first, last0 = [], self.last   # reused prefix of the first run; `last` before this request's first DONE
         self.read_ms = 0.0             # the prompt-read time of every run this request makes
@@ -282,6 +282,7 @@ class EngineBatch:
                                 self._yielded = None
                                 continue
                         if self._yielded is not None:           # gave way: waiting requests go first
+                            yielded_at = max(yielded_at, self._yielded[1])
                             self._hold(slot, self._yielded[1])
                             note(slot)
                             self._yielded = None
@@ -330,8 +331,20 @@ class EngineBatch:
 
                         def ask_yield():    # a shorter request waits: the read gives way at its next chunk boundary
                             nonlocal asked
-                            if (not asked and can_yield() and yields < self.YIELDS_MAX and
-                                    self._shorter_waiting(size())):
+                            if asked or not can_yield():
+                                return
+                            limit = size()
+                            if yields >= self.YIELDS_MAX:
+                                # A resumable grid can keep serving small arrivals after the initial yields. Require
+                                # fresh progress since the last yield, and only give way to a read of one chunk or less.
+                                turn = int(self.info.get("prefill_turn_rows") or 0)
+                                if not turn or not self.info.get("slot_cache"):
+                                    return
+                                read = self.prompt_progress().get("read", 0)
+                                if read < yielded_at + turn:
+                                    return
+                                limit = min(2 * turn, size() - read)
+                            if self._shorter_waiting(limit):
                                 self._send(f"BYIELD {slot}")
                                 asked = True
                         for x in self._control(cancel, pending.append, idle=ask_yield, prompt_len=size()):

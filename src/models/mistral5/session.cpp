@@ -35,6 +35,9 @@ public:
     // Prompt and decode share the engine's scratch. Give running slots turns between committed chunks only.
     int prefill_window_rows() const override { return e_.slots.size() > 1 ? kChunk : 0; }
     int prefill_beside_rows() const override { return kChunk + 1; }
+    std::string info_words() const override {
+        return prefill_window_rows() ? "prefill_turn_rows=" + std::to_string(kChunk) : "";
+    }
     int batch_rows() const override { return e_.batch_cap; }
     int max_window() const override { return e_.spec; }
     int max_verify_window() const override { return kWindow; }

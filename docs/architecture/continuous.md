@@ -60,7 +60,9 @@ newest-first preemption with preempted requests resuming before new ones) with t
   and their memory gives way to a request the pool cannot otherwise hold (preemption), never the reverse.
 - **Skip-ahead.** A long prompt read gives way at its next chunk boundary to a much shorter waiting request (`BYIELD`), so a
   client's next short turn does not wait for another client's whole read; vLLM's running partial prefill takes the whole
-  leftover budget. The server and the shared engine do it for every model alike.
+  leftover budget. After two yields a model that reports `prefill_turn_rows` may give way again once its read has
+  advanced by at least that many rows. The waiting text must fit in one turn and be at most half the remaining read.
+  Mistral 5 reports its 4096-row chunk and runs decode windows between chunks, including in peer mode.
 
 Swap preemption stands in for vLLM's recompute: the tokens are the same and nothing is read again.
 
