@@ -509,78 +509,153 @@ __global__ void score_index(const uint8_t* idx, const float* iq, const float* iw
             score[size_t(to) * ld + i0 + r + 8] = v;
     }
 }
-// The exclusive count of set flags before this thread in the block, and the block's total.
-__device__ int rank_of(bool flag, int& total) {
-    __shared__ int counts[8];
-    const unsigned m = __ballot_sync(0xffffffff, flag);
-    const int lane = threadIdx.x % 32, wp = threadIdx.x / 32;
-    if (!lane)
-        counts[wp] = __popc(m);
-    __syncthreads();
-    int r = __popc(m & ((1u << lane) - 1u));
-    total = 0;
-    for (int j = 0; j < 8; j++) {
-        if (j < wp)
-            r += counts[j];
-        total += counts[j];
-    }
-    __syncthreads();
-    return r;
+// The kSelect highest scores of a row, ties to the earlier cell, the cells written in order (a row of at most kSelect cells
+// takes them all): the threshold by a radix select of the scores' order-preserving keys, 8 bits a pass, then the cells
+// above it and the first ties. A long row among few is split in two stages so that more blocks work on it: each block
+// takes the kSelect best of a chunk of the row, one block the kSelect best of those candidates. A cell among the row's
+// best is among its chunk's, and the candidates stay in cell order, so both ways give the same cells in the same order.
+constexpr int kTopThreads = 1024, kTopChunkCells = 32768, kTopMaxChunks = 64;
+__device__ __forceinline__ uint32_t order_key(float f) {
+    const unsigned u = __float_as_uint(f + 0.f);
+    return u >> 31 ? ~u : u | 0x80000000u;
 }
-// The kSelect highest scores of a row (ties to the earlier cell), by the bytes of their order-preserving keys; the cells
-// come out in order.
-__global__ void select_top(const float* scores, int ld, int* out, int pos) {
-    __shared__ int hist[256];
-    __shared__ int step[2];
-    const int t = threadIdx.x, row = blockIdx.x, n = pos + row + 1;
-    auto score = scores + size_t(row) * ld;
-    auto cells = out + size_t(row) * kSelect;
+struct TopShared {
+    uint32_t hist[256];
+    uint32_t prefix, want;
+    int warp_cnt[kTopThreads / 32], wt[kTopThreads / 32];
+    int base;
+};
+// The `take` of the n elements that rank first (a larger key first, the lower index on a tie): out(rank, i) for each,
+// ranks in index order. elem(i, key) gives an element's key, or false for a hole.
+template <class Elem, class Out>
+__device__ __forceinline__ void top_select(TopShared& sm, int64_t n, uint32_t take, Elem elem, Out out) {
+    uint32_t pre = 0, mask = 0, want = take;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = threadIdx.x; i < 256; i += kTopThreads)
+            sm.hist[i] = 0;
+        __syncthreads();
+        for (int64_t i = threadIdx.x; i < n; i += kTopThreads) {
+            uint32_t k;
+            if (elem(i, k) && (k & mask) == pre)
+                atomicAdd(&sm.hist[(k >> shift) & 255u], 1u);
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            uint32_t acc = 0;
+            int d = 255;
+            for (; d > 0; --d) {
+                if (acc + sm.hist[d] >= want)
+                    break;
+                acc += sm.hist[d];
+            }
+            sm.prefix = pre | uint32_t(d) << shift;
+            sm.want = want - acc;
+        }
+        __syncthreads();
+        pre = sm.prefix;
+        want = sm.want;
+        mask |= 255u << shift;
+        __syncthreads();
+    }
+    // pre: the threshold key; want: the ties to take, the lowest indices first
+    if (threadIdx.x == 0)
+        sm.base = 0;
+    __syncthreads();
+    int ties_taken = 0;
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    const unsigned lt = (1u << lane) - 1u;
+    for (int64_t c0 = 0; c0 < n; c0 += kTopThreads) {
+        const int64_t i = c0 + threadIdx.x;
+        uint32_t k = 0;
+        const bool valid = i < n && elem(i, k);
+        const bool above = valid && k > pre, tie = valid && k == pre;
+        const unsigned tb = __ballot_sync(0xffffffffu, tie);
+        if (lane == 0)
+            sm.wt[w] = __popc(tb);
+        __syncthreads();
+        int before_t = 0, all_t = 0;
+        for (int j = 0; j < kTopThreads / 32; ++j) {
+            if (j < w)
+                before_t += sm.wt[j];
+            all_t += sm.wt[j];
+        }
+        const bool keep = above || (tie && ties_taken + before_t + __popc(tb & lt) < int(want));
+        const unsigned kb = __ballot_sync(0xffffffffu, keep);
+        __syncthreads();
+        if (lane == 0)
+            sm.warp_cnt[w] = __popc(kb);
+        __syncthreads();
+        int before = 0, total = 0;
+        for (int j = 0; j < kTopThreads / 32; ++j) {
+            if (j < w)
+                before += sm.warp_cnt[j];
+            total += sm.warp_cnt[j];
+        }
+        if (keep)
+            out(sm.base + before + __popc(kb & lt), i);
+        ties_taken += all_t;
+        __syncthreads();
+        if (threadIdx.x == 0)
+            sm.base += total;
+        __syncthreads();
+    }
+}
+// Block per row, the row whole.
+__global__ void __launch_bounds__(kTopThreads) select_top(const float* scores, int ld, int* out, int pos) {
+    const int row = blockIdx.x;
+    const int64_t n = pos + row + 1;
+    int* cells = out + size_t(row) * kSelect;
     if (n <= kSelect) {
-        for (int i = t; i < kSelect; i += 256)
+        for (int i = threadIdx.x; i < kSelect; i += kTopThreads)
             cells[i] = i;
         return;
     }
-    auto key = [&](int i) {
-        const unsigned u = __float_as_uint(score[i] + 0.f);
-        return u >> 31 ? ~u : u | 0x80000000u;
-    };
-    unsigned prefix = 0;
-    int need = kSelect;
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        hist[t] = 0;
-        __syncthreads();
-        for (int i = t; i < n; i += 256) {
-            const unsigned k = key(i);
-            if (shift == 24 || k >> (shift + 8) == prefix)
-                atomicAdd(&hist[(k >> shift) & 255], 1);
-        }
-        __syncthreads();
-        if (t == 0) {
-            int b = 255, left = need;
-            while (hist[b] < left)
-                left -= hist[b--];
-            step[0] = b;
-            step[1] = left;
-        }
-        __syncthreads();
-        prefix = prefix << 8 | unsigned(step[0]);
-        need = step[1];
-        __syncthreads();
+    const float* s = scores + size_t(row) * ld;
+    __shared__ TopShared sm;
+    top_select(sm, n, kSelect, [&](int64_t i, uint32_t& k) { k = order_key(s[i]); return true; },
+               [&](int rank, int64_t i) { cells[rank] = int(i); });
+}
+// Grid (chunk, row): the best of the chunk's cells as (key, cell) in cell order, and how many.
+__global__ void __launch_bounds__(kTopThreads) select_chunk(const float* scores, int ld, int pos, int chunk, int chunks,
+                                                           uint64_t* cand, int* count) {
+    const int c = blockIdx.x, row = blockIdx.y;
+    const int64_t n = pos + row + 1, c0 = int64_t(c) * chunk;
+    if (n <= kSelect || c0 >= n)
+        return;
+    const int64_t m = min(int64_t(chunk), n - c0);
+    const uint32_t take = uint32_t(min(int64_t(kSelect), m));
+    const float* s = scores + size_t(row) * ld + c0;
+    uint64_t* o = cand + (size_t(row) * chunks + c) * kSelect;
+    if (threadIdx.x == 0)
+        count[size_t(row) * chunks + c] = int(take);
+    __shared__ TopShared sm;
+    top_select(sm, m, take, [&](int64_t i, uint32_t& k) { k = order_key(s[i]); return true; },
+               [&](int rank, int64_t i) { o[rank] = uint64_t(order_key(s[i])) << 32 | uint32_t(c0 + i); });
+}
+// Block per row: the best of its chunks' candidates.
+__global__ void __launch_bounds__(kTopThreads) select_merge(int* out, int pos, int chunk, int chunks, const uint64_t* cand,
+                                                           const int* count) {
+    const int row = blockIdx.x;
+    const int64_t n = pos + row + 1;
+    int* cells = out + size_t(row) * kSelect;
+    if (n <= kSelect) {
+        for (int i = threadIdx.x; i < kSelect; i += kTopThreads)
+            cells[i] = i;
+        return;
     }
-    int base = 0;
-    for (int at = 0; at < n; at += 256) {
-        const int i = at + t;
-        const unsigned k = i < n ? key(i) : 0;
-        int total;
-        const bool tied = i < n && k == prefix;
-        const int before = rank_of(tied, total);
-        const bool take = i < n && (k > prefix || (tied && before < need));
-        need -= min(need, total);
-        const int r = rank_of(take, total);
-        if (take)
-            cells[base + r] = i;
-        base += total;
-    }
+    const int used = int((n + chunk - 1) / chunk);
+    const uint64_t* cr = cand + size_t(row) * chunks * kSelect;
+    const int* nr = count + size_t(row) * chunks;
+    __shared__ TopShared sm;
+    top_select(sm, int64_t(used) * kSelect, kSelect,
+               [&](int64_t i, uint32_t& k) {
+                   const int c = int(i / kSelect), j = int(i - int64_t(c) * kSelect);
+                   if (j >= nr[c])
+                       return false;
+                   k = uint32_t(cr[i] >> 32);
+                   return true;
+               },
+               [&](int rank, int64_t i) { cells[rank] = int(cr[i] & 0xffffffffu); });
 }
 // 128 cells of a row against its 16 heads: cells are the product's rows, heads its columns.
 __global__ void score_cells_kernel(Bank m, const float* qs, int ldq, const int* sel, float* scores, int pos,
@@ -831,8 +906,31 @@ void score_cells(Bank m, const float* iq, const float* iw, int ldw, float* score
     const int n = pos + T;
     score_index<<<(n + 63) / 64, 128, 0, s>>>(m.idx, iq, iw, ldw, score, ld, n, T);
 }
-void select_cells(const float* score, int ld, int* cells, int pos, int T, cudaStream_t s) {
-    select_top<<<T, 256, 0, s>>>(score, ld, cells, pos);
+// The chunks a call's rows are split into: one when the rows already fill the card.
+static int top_chunks(int rows, int64_t cells) {
+    static const int sms = [] {
+        int d = 0, n = 0;
+        cudaGetDevice(&d);
+        cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d);
+        return n;
+    }();
+    const int64_t by_cells = (cells + kTopChunkCells - 1) / kTopChunkCells;
+    return int(std::max<int64_t>(1, std::min<int64_t>({by_cells, sms / std::max(rows, 1), kTopMaxChunks})));
+}
+size_t select_scratch_bytes(int rows) {
+    return size_t(rows) * kTopMaxChunks * (kSelect * sizeof(uint64_t) + sizeof(int)) + 256;
+}
+void select_cells(const float* score, int ld, int* cells, int pos, int T, void* scratch, size_t scratch_bytes, cudaStream_t s) {
+    const int chunks = top_chunks(T, int64_t(pos) + T);
+    if (chunks < 2 || size_t(T) * chunks * (kSelect * sizeof(uint64_t) + sizeof(int)) > scratch_bytes) {
+        select_top<<<T, kTopThreads, 0, s>>>(score, ld, cells, pos);
+        return;
+    }
+    const int chunk = int(((int64_t(pos) + T + chunks - 1) / chunks + 1023) / 1024 * 1024);
+    auto* cand = static_cast<uint64_t*>(scratch);
+    auto* count = reinterpret_cast<int*>(cand + size_t(T) * chunks * kSelect);
+    select_chunk<<<dim3(chunks, T), kTopThreads, 0, s>>>(score, ld, pos, chunk, chunks, cand, count);
+    select_merge<<<T, kTopThreads, 0, s>>>(cells, pos, chunk, chunks, cand, count);
 }
 // A warp a cell: many reads in flight, so cells in host memory come at the link's rate.
 __global__ void gather_cells(Bank m, const int* sel, uint8_t* near, int pos) {

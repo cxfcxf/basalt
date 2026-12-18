@@ -151,6 +151,8 @@ struct Engine final : model::LoadedModel {
     float *hidden = nullptr;        // a chunk's output rows, after the row before it
     float *iq = nullptr, *ikw = nullptr, *ik = nullptr, *cell_score = nullptr, *key_score = nullptr;
     int *cells = nullptr, tile = 0;
+    void* select_scratch = nullptr;   // a window's long rows' selection over several blocks
+    size_t select_bytes = 0;
     std::vector<CpuGroup> cpu_groups;
     std::vector<int> order;         // scratch of the routing plan
     std::array<std::vector<std::pair<int, float>>, E> by_expert;

@@ -370,6 +370,8 @@ void Engine::prepare(const model::LoadRequest& req, core::LoadPlan& reads) {
     cell_score = a.allocate<float>(size_t(tile) * ctx);
     key_score = a.allocate<float>(size_t(tile) * 16 * kSelect);
     cells = a.allocate<int>(size_t(tile) * kSelect);
+    select_bytes = select_scratch_bytes(kWindow);
+    select_scratch = a.allocate<uint8_t>(select_bytes);
     hidden = a.allocate<float>((T + 1) * H);
     if (resident < ctx) {
         kv_stage = a.allocate<uint8_t>(size_t(ctx) * kv_row);
@@ -637,7 +639,7 @@ void Engine::attention(const Layer& l, int T, const Seg* segs, int n_segs) {
             const bool pick = cell + n > kSelect;
             if (pick) {
                 score_cells(read, iq + row * 512, ikw + row * 132 + 128, 132, cell_score, ctx, cell, n, s);
-                select_cells(cell_score, ctx, cells, cell, n, s);
+                select_cells(cell_score, ctx, cells, cell, n, select_scratch, select_bytes, s);
                 if (spilled && window)
                     gather(own, cells, kv_near, cell, n, s);
             }
