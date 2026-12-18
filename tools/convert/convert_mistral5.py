@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+import itertools
 import json
 from pathlib import Path
 import struct
@@ -121,6 +122,42 @@ class Shards:
         return codes.tobytes(), (bits >> 23).astype(np.uint8).tobytes()
 
 
+def vision_parts(s, cfg):
+    """The image encoder's tensors under the names it reads: BF16 as released (q|k|v and gate|up joined), norms in F32."""
+    ve = cfg["vision_encoder"]
+    W, F = int(ve["hidden_size"]), int(ve["intermediate_size"])
+    out = []
+
+    def bf16(name, keys, shapes):
+        for k, shape in zip(keys, shapes):
+            if s.index[k][3] != "BF16" or s.index[k][4] != shape:
+                raise ValueError(f"{k}: expected BF16 {shape}")
+        size = sum(s.index[k][2] for k in keys)
+        out.append((name, 30, Stream(size, itertools.chain.from_iterable(s.chunks(k) for k in keys))))
+
+    def f32(name, key, n):
+        if s.index[key][3] != "BF16" or s.index[key][4] != [n]:
+            raise ValueError(f"{key}: expected BF16 [{n}]")
+        out.append((name, 0, (s.array(key, "<u2").astype("<u4") << 16).tobytes()))
+
+    ps, m = int(ve["patch_size"]), int(ve["spatial_merge_size"])
+    bf16("v.patch_embd", ["vision_encoder.patch_conv.weight"], [[W, 3, ps, ps]])
+    f32("v.ln_pre", "vision_encoder.ln_pre.weight", W)
+    for i in range(int(ve["num_hidden_layers"])):
+        p, b = f"vision_encoder.transformer.layers.{i}.", f"v.blk.{i}."
+        f32(b + "attn_norm", p + "attention_norm.weight", W)
+        f32(b + "ffn_norm", p + "ffn_norm.weight", W)
+        bf16(b + "attn_qkv", [p + f"attention.w{x}.weight" for x in "qkv"], [[W, W]] * 3)
+        bf16(b + "attn_out", [p + "attention.wo.weight"], [[W, W]])
+        bf16(b + "ffn_gate_up", [p + "feed_forward.w1.weight", p + "feed_forward.w3.weight"], [[F, W]] * 2)
+        bf16(b + "ffn_down", [p + "feed_forward.w2.weight"], [[W, F]])
+    f32("v.pre_proj_norm", "pre_mm_projector_norm.weight", W)
+    bf16("v.merger", ["patch_merger.merging_layer.weight"], [[W, W * m * m]])
+    bf16("v.adapter_in", ["vision_language_adapter.w_in.weight"], [[cfg["dim"], W]])
+    bf16("v.adapter_out", ["vision_language_adapter.w_out.weight"], [[cfg["dim"], cfg["dim"]]])
+    return out
+
+
 def e4m3_table():
     """The nearest E4M3 code (ties to even, saturating) of every BF16 value."""
     code = np.arange(127)
@@ -207,6 +244,12 @@ def pack(src, out):
         for (k, ty, ty_id, dims, size), off in zip(kept, w.add_parts("gguf", parts, 256)):
             tensors[k] = dict(type=ty, type_id=ty_id, shape=dims, bytes=size, offset=off)
         w.add_chunks("experts", s.experts())
+        vision = vision_parts(s, cfg)
+        offsets = w.add_parts("vision/mmproj", [part for _, _, part in vision], 256)
+        vision_tensors = {
+            name: dict(type_id=ty, bytes=len(part) if isinstance(part, bytes) else part.size, offset=off)
+            for (name, ty, part), off in zip(vision, offsets)
+        }
         w.add_file("license", str(src / "LICENSE.md"))
         meta = dict(
             format="basalt",
@@ -216,6 +259,7 @@ def pack(src, out):
             gguf_kv=kv,
             hf_config=cfg,
             tensors=tensors,
+            vision_tensors=vision_tensors,
             license={"name": "Mistral 5 Ecosystem Open-Weight License"},
             checkpoint={
                 "expert_layers": [*MOE, "mtp"],

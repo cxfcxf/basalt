@@ -1,6 +1,8 @@
 // src/models/mistral5/engine.cpp - Nano's load, its trunk over rows of a sequence, the routed experts' three homes and
 // the drafter's block.
 #include "engine.hpp"
+#include "pack.hpp"
+#include "vision.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/model_file.hpp"
@@ -161,8 +163,30 @@ void Engine::prepare(const model::LoadRequest& req, core::LoadPlan& reads) {
     const auto* ts = file.meta().get("tensors");
     if (!ts || dense.empty() || packed.bytes != expert_bytes * E * kExpertLayers)
         throw std::runtime_error("missing or incompatible model sections: convert the checkpoint again");
-    if (req.max_context > shape.context_length || req.spec > kWindow || req.vision)
-        throw std::runtime_error("runs text, --spec 0 to 8, within the model's context");
+    if (req.max_context > shape.context_length || req.spec > kWindow)
+        throw std::runtime_error("runs --spec 0 to 8, within the model's context");
+    if (req.vision) {
+        // the image encoder's weights stay in host memory; an encode streams them through the main card
+        const auto* vt = file.meta().get("vision_tensors");
+        const auto* cfg = file.meta().get("hf_config");
+        const auto* ve = cfg ? cfg->get("vision_encoder") : nullptr;
+        const auto section = file.range("vision/mmproj");
+        if (!vt || !ve || section.empty())
+            throw std::runtime_error("this pack has no image encoder: convert the checkpoint again");
+        Pack p;
+        auto num = [&](const char* k) { return ve->get(k)->num(); };
+        p.geo = {H, float(cfg->get("norm_eps")->num()), int(num("num_hidden_layers")), int(num("hidden_size")),
+                 int(num("intermediate_size")), int(num("num_attention_heads")), int(num("patch_size")),
+                 int(num("max_image_size")), int(num("spatial_merge_size")), float(num("rope_theta"))};
+        img_token = int(num("image_token_id"));
+        img_break = int(num("image_break_token_id"));
+        img_end = int(num("image_end_token_id"));
+        for (const auto& [name, t] : vt->members)
+            p.tensors[name] = {int(t.get("type_id")->u64()), section.offset + t.get("offset")->u64(), t.get("bytes")->u64()};
+        vision_path = section.path;
+        vision_pack = std::make_unique<Pack>(std::move(p));
+        encoder = std::make_unique<ImageEncoder>();
+    }
     ctx = req.max_context > 0 ? int(req.max_context) : 8192;
     resident = req.kv_resident > 0 ? int(std::clamp<int64_t>(req.kv_resident, kSelect, ctx)) : ctx;
     spec = std::max(req.spec, 1);
@@ -527,14 +551,7 @@ model::Result Engine::back(Slot& sl, int64_t positions) {
     if (positions <= sl.cells->backed())
         return {};
     on(0);
-    const uint64_t grow = sl.cells->growth(positions);
-    size_t free, total;
-    check(cudaMemGetInfo(&free, &total));
-    if (free < grow + keep_free && copied) {
-        const size_t short_by = (grow + keep_free - free + expert_bytes - 1) / expert_bytes;
-        const size_t drop = std::min(copied, (short_by + copy_step - 1) / copy_step * copy_step);
-        set_copies(copied - drop);
-    }
+    make_room(sl.cells->growth(positions));
     bool refused = false;
     std::string err;
     if (!sl.cells->back(positions, pool, s, refused, err, keep_free))
@@ -542,9 +559,32 @@ model::Result Engine::back(Slot& sl, int64_t positions) {
                 "mistral5: the card has no room for the cells of " + std::to_string(positions) + " positions: " + err};
     return {};
 }
+void Engine::make_room(uint64_t bytes) {
+    on(0);
+    size_t free, total;
+    check(cudaMemGetInfo(&free, &total));
+    if (free < bytes + keep_free && copied) {
+        const size_t short_by = (bytes + keep_free - free + expert_bytes - 1) / expert_bytes;
+        const size_t drop = std::min(copied, (short_by + copy_step - 1) / copy_step * copy_step);
+        set_copies(copied - drop);
+    }
+}
 void Engine::trim(Slot& sl, int64_t positions) {
     on(0);
     sl.cells->trim(positions, pool);
+}
+void Engine::stage_encoder() {
+    if (encoder->staged())
+        return;
+    std::string err;
+    const int fd = platform::open_fd_utf8(vision_path);
+    const bool staged = fd >= 0 && encoder->stage(*vision_pack, fd, err);
+    if (fd >= 0)
+        platform::close_fd(fd);
+    if (!staged)
+        throw std::runtime_error("the image encoder did not load: " + (fd < 0 ? vision_path : err));
+    log::info("basalt mistral5", "image encoder: %.1f GiB in host memory, %.0f MiB of the main card while it reads a picture",
+              double(encoder->weights_bytes()) / (1ull << 30), double(encoder->region_bytes()) / (1 << 20));
 }
 std::string Engine::gpu_report(int card) const {
     return card < 2 ? std::to_string(placed[size_t(card)]) + " experts" : std::string();
@@ -805,7 +845,7 @@ void Engine::collect(const Layer& l, int T) {
     project_any(l.up, joined, L, extra, H, T);
 }
 
-void Engine::trunk(const int32_t* tokens, int T, const Seg* segs, int n_segs, bool keep, float* out) {
+void Engine::trunk(const int32_t* tokens, int T, const Seg* segs, int n_segs, bool keep, float* out, const float* picture) {
     for (int t = 0; t < T; t++)
         if (tokens[t] < 0 || tokens[t] >= V)
             throw std::runtime_error("token out of range");
@@ -813,8 +853,13 @@ void Engine::trunk(const int32_t* tokens, int T, const Seg* segs, int n_segs, bo
         if (segs[g].pos < 0 || segs[g].pos + segs[g].rows > ctx)
             throw std::runtime_error("position out of range");
     windowed = !keep;
-    embed(tokens, T);
-    embed_wide(embed_dev, residual, T, s);
+    if (picture) {
+        copy(extra, picture, size_t(T) * H * sizeof(float), cudaMemcpyHostToDevice, s);
+        embed_rows(extra, residual, T, s);
+    } else {
+        embed(tokens, T);
+        embed_wide(embed_dev, residual, T, s);
+    }
     for (const auto& l : layers) {
         if (l.expert >= 0) {
             read_norm(l.sc, residual, cut, T, s);

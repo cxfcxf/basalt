@@ -19,16 +19,23 @@ CALL = "[TOOL_CALLS]"
 ARGS = "[ARGS]"
 
 
+IMAGE = "[IMG]"
+
+
 def _text(content) -> str:
+    """A message's text, each picture in it an [IMG] the server expands to the engine's rows."""
     if content is None:
         return ""
     if isinstance(content, str):
         return content
     parts = []
     for part in content:
-        if part.get("type") != "text":
-            raise ValueError("Nano takes text only")
-        parts.append(part["text"])
+        if part.get("type") == "image":
+            parts.append(IMAGE)
+        elif part.get("type") == "text":
+            parts.append(part["text"])
+        else:
+            raise ValueError("Nano takes text and images")
     return "".join(parts)
 
 
@@ -207,6 +214,9 @@ class MistralParser:
 
 class Mistral5(Dialect):
     name = "mistral5"
+    image_pad = IMAGE
+    image_start = ""                  # every [IMG] is a picture: the server expands it to the engine's rows
+    in_engine_vision = True
     uses_template_source = False
     stop_texts = ("</s>",)
     reasoning_close = CLOSE

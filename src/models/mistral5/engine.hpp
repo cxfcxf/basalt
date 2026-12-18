@@ -86,6 +86,8 @@ struct Seg {
     int row0, rows, pos;
 };
 
+class ImageEncoder;
+
 struct Engine final : model::LoadedModel {
     Arena a;
     Card main, peer;
@@ -96,6 +98,12 @@ struct Engine final : model::LoadedModel {
     uint8_t* kv_stage = nullptr;    // a prompt chunk's keys and values of one layer, on the card
     uint8_t* kv_near = nullptr;     // a window's rows' selected keys and values, on the card
     model::BatchShared batch;
+    std::unique_ptr<ImageEncoder> encoder;   // --vision: the image encoder, its weights read into host memory by the first picture
+    std::unique_ptr<struct Pack> vision_pack;
+    /// The encoder's weights in host memory, read on the first picture.
+    void stage_encoder();
+    int img_token = 10, img_break = 12, img_end = 13;
+    std::string vision_path;
     int batch_cap = kWindow;        // the rows of a batch window: a window a slot
     float* batch_logits = nullptr;  // a batch window's rows of logits
     bool windowed = false;          // the call runs decode windows: a row's bits do not depend on the rows beside it
@@ -159,7 +167,10 @@ struct Engine final : model::LoadedModel {
     const Bank& bank(const Layer& l) const { return at->banks[size_t(l.index)]; }
     /// Rows through the trunk: a prompt chunk of one slot (`keep`: its recurrent states move on) or decode windows of one
     /// or more slots, which leave the states as they were, for commit(). out + H takes the normed outputs.
-    void trunk(const int32_t* tokens, int T, const Seg* segs, int n_segs, bool keep, float* out);
+    /// `picture`: the rows' FP32 embeddings in host memory in place of the tokens' (a picture's rows).
+    void trunk(const int32_t* tokens, int T, const Seg* segs, int n_segs, bool keep, float* out, const float* picture = nullptr);
+    /// Copies given back until the main card has `bytes` free beside its reserve.
+    void make_room(uint64_t bytes);
     void project_rows(const Mat& m, const float* in, int ldi, float* out, int ldo, int T, bool act = false) {
         project(m, in, ldi, out, ldo, T, act, gemm, s);
     }

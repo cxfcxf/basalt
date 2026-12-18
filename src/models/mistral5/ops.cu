@@ -781,6 +781,15 @@ void project(const Mat& m, const float* x, int ldx, float* y, int ldy, int T, bo
 void embed_wide(const B* w, float* x, int T, cudaStream_t s) {
     embeddings<<<dim3(H / 256, T), 256, 0, s>>>(w, x, 3);
 }
+__global__ void float_rows(const float* w, float* x) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    const size_t t = blockIdx.y;
+    for (int j = 0; j < 3; j++)
+        x[(t * 3 + j) * H + i] = w[t * H + i];
+}
+void embed_rows(const float* w, float* x, int T, cudaStream_t s) {
+    float_rows<<<dim3(H / 256, T), 256, 0, s>>>(w, x);
+}
 void embed_plain(const B* w, float* x, int T, cudaStream_t s) {
     embeddings<<<dim3(H / 256, T), 256, 0, s>>>(w, x, 1);
 }

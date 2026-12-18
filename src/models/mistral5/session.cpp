@@ -1,5 +1,6 @@
 // src/models/mistral5/session.cpp - Nano's one conversation: prompts, decode windows, drafts and what a checkpoint keeps.
 #include "engine.hpp"
+#include "vision.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/device_copy.hpp"
@@ -76,28 +77,65 @@ public:
     }
 
     Result prefill_chunk(const PrefillRequest& r) override {
+        if (r.n_images)
+            return {Status::Refused, "Nano's pictures come as rows (prefill_embeddings)"};
+        return read(r.tokens, nullptr, r.n_tokens, r.pos, r.stop, r.progress);
+    }
+    /// A picture file's prompt block: its [IMG] rows the encoder's, its breaks and end those tokens' embeddings. The
+    /// encoder takes its buffers from the main card's copies and gives them back.
+    Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, ImageGrid& grid) override {
         return run([&]() -> Result {
-            if (r.n_images)
-                return {Status::Refused, "Nano reads text only"};
-            if (auto b = e_.back(slot_, r.pos + r.n_tokens); b.status != Status::Ok)
+            if (!e_.encoder)
+                return {Status::NotImplemented, "mistral5: started without --vision"};
+            std::vector<float> brk(H), end(H);
+            for (int i = 0; i < H; i++) {
+                const uint32_t a = uint32_t(e_.embeddings[size_t(e_.img_break) * H + size_t(i)]) << 16,
+                               b = uint32_t(e_.embeddings[size_t(e_.img_end) * H + size_t(i)]) << 16;
+                std::memcpy(&brk[size_t(i)], &a, 4);
+                std::memcpy(&end[size_t(i)], &b, 4);
+            }
+            e_.stage_encoder();
+            check(cudaStreamSynchronize(e_.s));
+            e_.make_room(e_.encoder->region_bytes());
+            std::string err;
+            const bool ok = e_.encoder->encode(data, bytes, brk.data(), end.data(), rows, n_rows, err);
+            e_.refill(0);
+            if (!ok)
+                return {Status::Error, "mistral5: " + err};
+            grid = {};
+            return {};
+        });
+    }
+    /// A picture's rows read as a prompt's tokens are, the drafter taking each as an [IMG].
+    Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, ImageGrid) override {
+        if (n_rows < 1)
+            return {Status::Error, "mistral5: a picture of no rows"};
+        const std::vector<int32_t> ids(size_t(n_rows), e_.img_token);
+        return read(ids.data(), rows, n_rows, pos, nullptr, nullptr);
+    }
+    /// Prompt rows at pos: tokens, or `picture`'s FP32 rows (host memory) with their tokens for the drafter.
+    Result read(const int32_t* tokens, const float* picture, int n_tokens, int64_t pos, const std::function<bool()>& stop,
+                const std::function<void(int)>& progress) {
+        return run([&]() -> Result {
+            if (auto b = e_.back(slot_, pos + n_tokens); b.status != Status::Ok)
                 return b;
-            move_to(r.pos);
+            move_to(pos);
             // a chunk's rows go through the engine's buffer, which starts from the slot's row before them
             float* chunk = e_.hidden;
             copy_row(chunk, slot_.hidden);
-            for (int at = 0; at < r.n_tokens && !(at && r.stop && r.stop());) {
-                const int n = std::min(kChunk, r.n_tokens - at);
+            for (int at = 0; at < n_tokens && !(at && stop && stop());) {
+                const int n = std::min(kChunk, n_tokens - at);
                 const Seg one{&slot_, 0, n, cursor_};
-                e_.trunk(r.tokens + at, n, &one, 1, true, chunk);
+                e_.trunk(tokens + at, n, &one, 1, true, chunk, picture ? picture + size_t(at) * H : nullptr);
                 if (e_.drafts)
-                    e_.feed_cells(chunk, r.tokens + at, n, cursor_);
+                    e_.feed_cells(chunk, tokens + at, n, cursor_);
                 copy_row(chunk, chunk + size_t(n) * H);
                 at += n;
                 cursor_ += n;
                 fed_ = cursor_;
                 check(cudaStreamSynchronize(e_.s));
-                if (r.progress)
-                    r.progress(at);
+                if (progress)
+                    progress(at);
             }
             copy_row(slot_.hidden, chunk);
             check(cudaStreamSynchronize(e_.s));

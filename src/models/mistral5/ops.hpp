@@ -65,6 +65,8 @@ void expert_sum(const int* slots, const float* out, int lo, int hi, float* sum, 
 void project(const Mat&, const float* x, int ldx, float* y, int ldy, int T, bool relu2, const Gemm&, cudaStream_t);
 void embed_wide(const B* rows, float* state, int T, cudaStream_t);
 void embed_plain(const B* rows, float* x, int T, cudaStream_t);
+/// FP32 rows (a picture's) into the three residual streams.
+void embed_rows(const float* rows, float* x, int T, cudaStream_t);
 void read_norm(Wide, const float* state, float* x, int T, cudaStream_t);
 void write(Wide, float* state, const float* y, const float* z, int T, cudaStream_t);
 /// RMS norm, or a layer norm where `b` is given; rows of `x` are `ldx` apart, those of `y` `ldy`.

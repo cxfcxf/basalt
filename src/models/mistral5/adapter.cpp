@@ -26,7 +26,7 @@ public:
     int max_slots() const override { return 8; }
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     program::GpuModes gpu_modes() const override { return {2, 0, 0, true}; }
-    TokenNames token_names() const override { return {{"</s>"}, "[INST]", "", "", "", ""}; }
+    TokenNames token_names() const override { return {{"</s>"}, "[INST]", "[IMG]", "", "", ""}; }
     PreTokenizer pretokenizer() const override { return {"mistral5", tekken, true}; }
     // A call is [TOOL_CALLS]NAME[ARGS]{...}; several follow each other.
     program::grammar::ToolForm tool_form() const override {
