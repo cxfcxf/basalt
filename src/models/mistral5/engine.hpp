@@ -4,6 +4,7 @@
 #include "ops.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/batch_driver.hpp"
 #include <array>
 #include <memory>
 #include <string>
@@ -79,6 +80,12 @@ struct Slot {
     Commit commit{};
 };
 
+/// Rows of one slot's conversation in a call: rows [row0, row0 + rows) at positions pos, pos + 1, ...
+struct Seg {
+    Slot* slot;
+    int row0, rows, pos;
+};
+
 struct Engine final : model::LoadedModel {
     Arena a;
     Card main, peer;
@@ -88,6 +95,10 @@ struct Engine final : model::LoadedModel {
     Slot* at = nullptr;             // the slot the calls run for
     uint8_t* kv_stage = nullptr;    // a prompt chunk's keys and values of one layer, on the card
     uint8_t* kv_near = nullptr;     // a window's rows' selected keys and values, on the card
+    model::BatchShared batch;
+    int batch_cap = kWindow;        // the rows of a batch window: a window a slot
+    float* batch_logits = nullptr;  // a batch window's rows of logits
+    bool windowed = false;          // the call runs decode windows: a row's bits do not depend on the rows beside it
     int ctx = 0, spec = 0, resident = 0;   // resident: the cells of a layer whose keys and values stay on the card
     model::ModelDesc shape = description();
     cudaStream_t s = nullptr;       // the layers' stream
@@ -146,15 +157,26 @@ struct Engine final : model::LoadedModel {
     /// The slot's state as a new conversation's.
     void reset();
     const Bank& bank(const Layer& l) const { return at->banks[size_t(l.index)]; }
-    /// Rows through the trunk at pos. A window (T <= kWindow) leaves the recurrent states as they were, for commit();
-    /// otherwise (`keep`) they move on. out + H takes the normed outputs.
-    void trunk(const int32_t* tokens, int T, int pos, bool keep, float* out);
+    /// Rows through the trunk: a prompt chunk of one slot (`keep`: its recurrent states move on) or decode windows of one
+    /// or more slots, which leave the states as they were, for commit(). out + H takes the normed outputs.
+    void trunk(const int32_t* tokens, int T, const Seg* segs, int n_segs, bool keep, float* out);
     void project_rows(const Mat& m, const float* in, int ldi, float* out, int ldo, int T, bool act = false) {
         project(m, in, ldi, out, ldo, T, act, gemm, s);
     }
+    /// A window's rows in the decode windows' product, kWindow at a time, so a row's bits are the same in any batch.
+    void project_window(const Mat& m, const float* in, int ldi, float* out, int ldo, int T, bool act = false) {
+        for (int r = 0; r < T; r += kWindow)
+            project(m, in + size_t(r) * ldi, ldi, out + size_t(r) * ldo, ldo, std::min(kWindow, T - r), act, gemm, s);
+    }
+    void project_any(const Mat& m, const float* in, int ldi, float* out, int ldo, int T, bool act = false) {
+        if (windowed)
+            project_window(m, in, ldi, out, ldo, T, act);
+        else
+            project_rows(m, in, ldi, out, ldo, T, act);
+    }
     void embed(const int32_t* tokens, int T);
-    void mix(const Layer&, int T, int pos, bool keep);
-    void attention(const Layer&, int T, int pos);
+    void mix(const Layer&, int T, const Seg*, int n_segs, bool keep);
+    void attention(const Layer&, int T, const Seg*, int n_segs);
     void pick(const Layer&, const float* shortcut, int T);
     void send(const Layer&, int T);
     void run_card(Card&, int T);

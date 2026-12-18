@@ -1,5 +1,6 @@
 // src/models/mistral5/session.cpp - Nano's one conversation: prompts, decode windows, drafts and what a checkpoint keeps.
 #include "engine.hpp"
+#include "basalt/model/batch_driver.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/head_draws.hpp"
@@ -14,7 +15,7 @@ using namespace model;
 
 // The trunk runs a window without moving the recurrent states; the next call's position says how many of its rows stand,
 // and settle() moves the states on by those.
-class Session final : public ModelSession {
+class Session final : public BatchSession {
 public:
     Session(Engine& e, Slot& slot) : e_(e), slot_(slot) {
         draws_.init(V, [this](size_t bytes) -> void* {
@@ -31,6 +32,7 @@ public:
     }
 
     int prefill_window_rows() const override { return 0; }
+    int batch_rows() const override { return e_.batch_cap; }
     int max_window() const override { return e_.spec; }
     int max_verify_window() const override { return kWindow; }
     bool copy_drafts() const override { return true; }
@@ -85,7 +87,8 @@ public:
             copy_row(chunk, slot_.hidden);
             for (int at = 0; at < r.n_tokens && !(at && r.stop && r.stop());) {
                 const int n = std::min(kChunk, r.n_tokens - at);
-                e_.trunk(r.tokens + at, n, cursor_, true, chunk);
+                const Seg one{&slot_, 0, n, cursor_};
+                e_.trunk(r.tokens + at, n, &one, 1, true, chunk);
                 if (e_.drafts)
                     e_.feed_cells(chunk, r.tokens + at, n, cursor_);
                 copy_row(chunk, chunk + size_t(n) * H);
@@ -109,31 +112,13 @@ public:
             if (auto b = e_.back(slot_, r.pos + T); b.status != Status::Ok)
                 return b;
             move_to(r.pos);
-            e_.trunk(r.tokens, T, cursor_, false, slot_.hidden);
+            const Seg one{&slot_, 0, T, cursor_};
+            e_.trunk(r.tokens, T, &one, 1, false, slot_.hidden);
             rows_ = T;
             std::copy(r.tokens, r.tokens + T, window_);
-            e_.project_rows(e_.head, slot_.hidden + H, H, slot_.logits, V, T);
-            sampling_ = r.sampling ? *r.sampling : kernels::SamplerParams{};
-            if (!r.sampling)
-                sampling_.greedy = true;
-            history_len_ = r.history ? r.history_len : 0;
-            if (history_len_ < 0)
-                return {Status::Error, "invalid history"};
-            if (size_t(history_len_) * kWindow > history_room_) {
-                history_room_ = size_t(history_len_) * kWindow;
-                history_ = e_.a.allocate<int>(history_room_);
-            }
-            if (history_len_)
-                check(cudaMemcpyAsync(history_, r.history, size_t(T) * size_t(history_len_) * 4, cudaMemcpyHostToDevice, e_.s));
-            auto p = sampling_;
-            p.logit_bias = draws_.bias();
-            if (!p.greedy && p.temperature > 0.f &&
-                kernels::sampler_list_len(p.top_k, V) > kernels::kSamplerNarrowMax && !kernels::sampler_wide_reserve(V, e_.s))
-                return {Status::Error, "no memory for the sampler"};
-            kernels::sample_tokens(slot_.logits, T, V, history_len_ ? history_ : nullptr, history_len_, p, picks_, e_.s);
-            check(cudaMemcpyAsync(host_, picks_, size_t(T) * 4, cudaMemcpyDeviceToHost, e_.s));
-            if (r.logits)
-                check(cudaMemcpyAsync(r.logits, slot_.logits + size_t(T - 1) * V, size_t(V) * 4, cudaMemcpyDeviceToHost, e_.s));
+            e_.project_window(e_.head, slot_.hidden + H, H, slot_.logits, V, T);
+            if (auto d = draw(r); !d.ok())
+                return d;
             check(cudaStreamSynchronize(e_.s));
             if (r.next_token)
                 *r.next_token = host_[T - 1];
@@ -303,7 +288,84 @@ public:
         });
     }
 
+protected:
+    const char* batch_name() const override { return "mistral5"; }
+    int64_t batch_context() const override { return e_.ctx; }
+    BatchShared& batch_shared() override { return e_.batch; }
+    cudaStream_t batch_stream() const override { return e_.s; }
+    bool batch_captured() const override { return false; }   // the host plans each layer's experts
+    bool batch_reserve(const DecodeRequest& r, std::string& err) override {
+        const Result res = run([&]() -> Result {
+            if (r.n_tokens < 1 || r.n_tokens > kWindow)
+                return {Status::Error, "a Nano window holds 1 to 8 rows"};
+            if (auto b = e_.back(slot_, r.pos + r.n_tokens); !b.ok())
+                return b;
+            move_to(r.pos);
+            return {};
+        });
+        err = res.message;
+        return res.ok();
+    }
+    bool batch_stage(const BatchView&, GraphLru<core::CapturedGraph>::Key&, std::string&) override { return true; }
+    bool batch_forward(const BatchView& v, std::string& err) override {
+        const Result res = run([&]() -> Result {
+            std::vector<Seg> segs;
+            for (int i = 0; i < v.n; i++) {
+                auto* s = static_cast<Session*>(v.ss[i]);
+                const auto& w = v.w.segs[size_t(i)];
+                if (w.pos0 != s->cursor_)
+                    return {Status::Error, "a batch window does not follow its slot's state"};
+                segs.push_back({&s->slot_, w.row0, w.rows, s->cursor_});
+                s->rows_ = w.rows;
+                std::copy(v.w.tokens.begin() + w.row0, v.w.tokens.begin() + w.row0 + w.rows, s->window_);
+            }
+            e_.trunk(v.w.tokens.data(), v.w.rows, segs.data(), v.n, false, e_.hidden);
+            e_.project_window(e_.head, e_.hidden + H, H, e_.batch_logits, V, v.w.rows);
+            return {};
+        });
+        err = res.message;
+        return res.ok();
+    }
+    void batch_take(const BatchView& v, int i) override {
+        const auto& w = v.w.segs[size_t(i)];
+        check(cudaMemcpyAsync(slot_.hidden + H, e_.hidden + size_t(1 + w.row0) * H, size_t(w.rows) * H * sizeof(float),
+                              cudaMemcpyDeviceToDevice, e_.s));
+        check(cudaMemcpyAsync(slot_.logits, e_.batch_logits + size_t(w.row0) * V, size_t(w.rows) * V * sizeof(float),
+                              cudaMemcpyDeviceToDevice, e_.s));
+    }
+    const int32_t* batch_draw(const BatchView& v, int i, std::string& err) override {
+        const Result res = draw(v.reqs[i]);
+        err = res.message;
+        return res.ok() ? host_ : nullptr;
+    }
+
 private:
+    /// The window's rows drawn with the request's sampling, queued: the picks into host_, the last row's logits to r.logits.
+    Result draw(const DecodeRequest& r) {
+        const int T = r.n_tokens;
+        sampling_ = r.sampling ? *r.sampling : kernels::SamplerParams{};
+        if (!r.sampling)
+            sampling_.greedy = true;
+        history_len_ = r.history ? r.history_len : 0;
+        if (history_len_ < 0)
+            return {Status::Error, "invalid history"};
+        if (size_t(history_len_) * kWindow > history_room_) {
+            history_room_ = size_t(history_len_) * kWindow;
+            history_ = e_.a.allocate<int>(history_room_);
+        }
+        if (history_len_)
+            check(cudaMemcpyAsync(history_, r.history, size_t(T) * size_t(history_len_) * 4, cudaMemcpyHostToDevice, e_.s));
+        auto p = sampling_;
+        p.logit_bias = draws_.bias();
+        if (!p.greedy && p.temperature > 0.f &&
+            kernels::sampler_list_len(p.top_k, V) > kernels::kSamplerNarrowMax && !kernels::sampler_wide_reserve(V, e_.s))
+            return {Status::Error, "no memory for the sampler"};
+        kernels::sample_tokens(slot_.logits, T, V, history_len_ ? history_ : nullptr, history_len_, p, picks_, e_.s);
+        check(cudaMemcpyAsync(host_, picks_, size_t(T) * 4, cudaMemcpyDeviceToHost, e_.s));
+        if (r.logits)
+            check(cudaMemcpyAsync(r.logits, slot_.logits + size_t(T - 1) * V, size_t(V) * 4, cudaMemcpyDeviceToHost, e_.s));
+        return {};
+    }
     template <class F> Result run(F&& f) {
         try {
             check(cudaSetDevice(0));

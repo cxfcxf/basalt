@@ -351,6 +351,10 @@ void Engine::prepare(const model::LoadRequest& req, core::LoadPlan& reads) {
         kv_stage = a.allocate<uint8_t>(size_t(ctx) * kv_row);
         kv_near = a.allocate<uint8_t>(size_t(kWindow) * kSelect * kv_row);
     }
+    batch_cap = kWindow * std::min(std::max(req.sessions, 1), 8);
+    batch.set_slots(std::max(req.sessions, 1));
+    if (batch_cap > kWindow)
+        batch_logits = a.allocate<float>(size_t(batch_cap) * V);
     slots.resize(size_t(std::max(req.sessions, 1)));
     for (auto& sl : slots) {
         sl.states = a.allocate<float>(size_t(kRecurrent) * state_width);
@@ -558,71 +562,89 @@ void Engine::embed(const int32_t* tokens, int T) {
         std::memcpy(to + size_t(t) * H, embeddings + size_t(tokens[t]) * H, H * sizeof(B));
     copy(embed_dev, to, size_t(T) * H * sizeof(B), cudaMemcpyHostToDevice, s);
 }
-void Engine::attention(const Layer& l, int T, int pos) {
-    project_rows(l.qkv, x, H, rows, mqa_row, T);
-    project_rows(l.ikw, x, H, ikw, 132, T);
+void Engine::attention(const Layer& l, int T, const Seg* segs, int n_segs) {
+    project_any(l.qkv, x, H, rows, mqa_row, T);
+    project_any(l.ikw, x, H, ikw, 132, T);
     norm(l.kn, l.kb, ikw, 132, ik, idx_row, idx_row, T, s);
-    const Bank& own = bank(l);
-    append(own, rows + 4096, rows + 4352, mqa_row, ik, pos, T, s);
-    // Past the resident cells, a prompt chunk's rows read most of the layer's, which come together on the card at once; a
-    // window's rows gather the cells they select.
-    Bank read = own;
-    const bool spilled = pos + T > own.resident;
-    if (spilled && T > kWindow) {
-        copy(kv_stage, own.kv, size_t(own.resident) * kv_row, cudaMemcpyDeviceToDevice, s);
-        copy(kv_stage + size_t(own.resident) * kv_row, own.far + size_t(own.resident) * kv_row,
-             size_t(pos + T - own.resident) * kv_row, cudaMemcpyHostToDevice, s);
-        read.kv = kv_stage;
-    }
-    const bool sparse = pos + T > kSelect;
+    bool sparse = false;
+    for (int g = 0; g < n_segs; g++)
+        sparse |= segs[g].pos + segs[g].rows > kSelect;
     if (sparse) {
         norm(l.qn, l.qb, x, H, cut, H, H, T, s);
-        project_rows(l.iq, cut, H, iq, 512, T);
+        project_any(l.iq, cut, H, iq, 512, T);
     }
-    for (int r = 0; r < T; r += tile) {
-        const int n = std::min(tile, T - r), at = pos + r;
-        const bool pick = at + n > kSelect;
-        if (pick) {
-            score_cells(read, iq + size_t(r) * 512, ikw + size_t(r) * 132 + 128, 132, cell_score, ctx, at, n, s);
-            select_cells(cell_score, ctx, cells, at, n, s);
-            if (spilled && T <= kWindow)
-                gather(own, cells, kv_near, at, n, s);
+    for (int g = 0; g < n_segs; g++) {
+        const Seg& sg = segs[g];
+        at = sg.slot;
+        const int r0 = sg.row0, n_rows = sg.rows, pos = sg.pos;
+        const bool window = n_rows <= kWindow;
+        const Bank& own = bank(l);
+        append(own, rows + size_t(r0) * mqa_row + 4096, rows + size_t(r0) * mqa_row + 4352, mqa_row,
+               ik + size_t(r0) * idx_row, pos, n_rows, s);
+        // Past the resident cells, a prompt chunk's rows read most of the layer's, which come together on the card at
+        // once; a window's rows gather the cells they select.
+        Bank read = own;
+        const bool spilled = pos + n_rows > own.resident;
+        if (spilled && !window) {
+            copy(kv_stage, own.kv, size_t(own.resident) * kv_row, cudaMemcpyDeviceToDevice, s);
+            copy(kv_stage + size_t(own.resident) * kv_row, own.far + size_t(own.resident) * kv_row,
+                 size_t(pos + n_rows - own.resident) * kv_row, cudaMemcpyHostToDevice, s);
+            read.kv = kv_stage;
         }
-        attend(read, rows + size_t(r) * mqa_row, mqa_row, pick ? cells : nullptr, key_score,
-               mixed + size_t(r) * 4096, at, n, s, spilled && pick && T <= kWindow ? kv_near : nullptr);
+        for (int r = 0; r < n_rows; r += tile) {
+            const int n = std::min(tile, n_rows - r), cell = pos + r;
+            const size_t row = size_t(r0 + r);
+            const bool pick = cell + n > kSelect;
+            if (pick) {
+                score_cells(read, iq + row * 512, ikw + row * 132 + 128, 132, cell_score, ctx, cell, n, s);
+                select_cells(cell_score, ctx, cells, cell, n, s);
+                if (spilled && window)
+                    gather(own, cells, kv_near, cell, n, s);
+            }
+            attend(read, rows + row * mqa_row, mqa_row, pick ? cells : nullptr, key_score, mixed + row * 4096, cell, n, s,
+                   spilled && pick && window ? kv_near : nullptr);
+        }
     }
-    project_rows(l.o, mixed, 4096, y, H, T);
+    project_any(l.o, mixed, 4096, y, H, T);
 }
-void Engine::mix(const Layer& l, int T, int pos, bool keep) {
+void Engine::mix(const Layer& l, int T, const Seg* segs, int n_segs, bool keep) {
     read_norm(l.att, residual, x, T, s);
     if (!l.recurrent)
-        attention(l, T, pos);
-    else {
+        attention(l, T, segs, n_segs);
+    else if (keep) {
+        at = segs[0].slot;
         float* state = at->states + size_t(l.index) * state_width;
         float* win = at->win_rows + size_t(l.index) * (3 + kWindow) * gdp_row;
-        if (keep) {
-            const size_t before = 3 * size_t(gdp_row) * sizeof(float);
-            float* now = rows + 3 * size_t(gdp_row);
-            copy(rows, win, before, cudaMemcpyDeviceToDevice, s);
-            project_rows(l.qkv, x, H, now, gdp_row, T);
-            copy(win, rows + size_t(T) * gdp_row, before, cudaMemcpyDeviceToDevice, s);
-            conv(l.cq, l.ck, l.cv, rows, feed, T, s);
-            recur(l.g, state, feed, now + gdp_width, mixed, true, T, s);
-        } else {
-            float* now = win + 3 * size_t(gdp_row);
-            float* qkv = at->win_qkv + size_t(l.index) * kWindow * gdp_width;
-            project_rows(l.qkv, x, H, now, gdp_row, T);
-            conv(l.cq, l.ck, l.cv, win, qkv, T, s);
-            recur(l.g, state, qkv, now + gdp_width, mixed, false, T, s);
-        }
+        const size_t before = 3 * size_t(gdp_row) * sizeof(float);
+        float* now = rows + 3 * size_t(gdp_row);
+        copy(rows, win, before, cudaMemcpyDeviceToDevice, s);
+        project_rows(l.qkv, x, H, now, gdp_row, T);
+        copy(win, rows + size_t(T) * gdp_row, before, cudaMemcpyDeviceToDevice, s);
+        conv(l.cq, l.ck, l.cv, rows, feed, T, s);
+        recur(l.g, state, feed, now + gdp_width, mixed, true, T, s);
         project_rows(l.o, mixed, 1536, y, H, T);
+    } else {
+        // every row's projection at once; each slot's rows then run on its own convolution rows and state
+        project_window(l.qkv, x, H, rows, gdp_row, T);
+        for (int g = 0; g < n_segs; g++) {
+            const Seg& sg = segs[g];
+            Slot& sl = *sg.slot;
+            float* win = sl.win_rows + size_t(l.index) * (3 + kWindow) * gdp_row;
+            float* now = win + 3 * size_t(gdp_row);
+            float* qkv = sl.win_qkv + size_t(l.index) * kWindow * gdp_width;
+            copy(now, rows + size_t(sg.row0) * gdp_row, size_t(sg.rows) * gdp_row * sizeof(float), cudaMemcpyDeviceToDevice, s);
+            conv(l.cq, l.ck, l.cv, win, qkv, sg.rows, s);
+            recur(l.g, sl.states + size_t(l.index) * state_width, qkv, now + gdp_width, mixed + size_t(sg.row0) * 1536,
+                  false, sg.rows, s);
+        }
+        project_window(l.o, mixed, 1536, y, H, T);
     }
     write(l.att, residual, y, nullptr, T, s);
 }
 
 // Routes the rows and brings the routes to the host. What the caller launches next runs while send() plans.
 void Engine::pick(const Layer& l, const float* shortcut, int T) {
-    project_rows(l.router, shortcut, H, routed, E + L, T);
+    project_any(l.router, shortcut, H, routed, E + L, T);
     route(routed, E + L, l.bias, route_out, T, s);
     copy(route_host, route_out, size_t(T) * (L + 2 * K) * sizeof(float), cudaMemcpyDeviceToHost, s);
     check(cudaStreamSynchronize(s));
@@ -651,7 +673,7 @@ void Engine::send(const Layer& l, int T) {
     for (int e : order) {
         const auto& h = homes[base + size_t(e)];
         const auto n = by_expert[size_t(e)].size();
-        if (T <= kWindow)
+        if (windowed)
             counts[base + size_t(e)] += n;
         (h.tier == 1 ? served.offloaded : served.lookups) += int64_t(n);
         if (h.tier == 0)
@@ -669,7 +691,7 @@ void Engine::send(const Layer& l, int T) {
     std::stable_sort(ram.begin(), ram.end(), [&](int p, int q) { return by_expert[size_t(p)].size() > by_expert[size_t(q)].size(); });
     const size_t resident[2] = {sent[0].size(), sent[1].size()};
     size_t moved = 0;
-    for (; T > kWindow && moved < ram.size(); moved++) {
+    for (; !windowed && moved < ram.size(); moved++) {
         const int c = dual && link_us[1] <= link_us[0] ? 1 : 0;
         const double left = cpu_us - cpu_expert_us - cpu_row_us * double(by_expert[size_t(ram[moved])].size());
         if (std::max(left, link_us[c] + link_expert_us) >= cpu_us)
@@ -780,15 +802,17 @@ void Engine::collect(const Layer& l, int T) {
         parts[n++] = peer_sum;
     }
     join(l.enorm, parts[0], parts[1], parts[2], joined, T, s);
-    project_rows(l.up, joined, L, extra, H, T);
+    project_any(l.up, joined, L, extra, H, T);
 }
 
-void Engine::trunk(const int32_t* tokens, int T, int pos, bool keep, float* out) {
+void Engine::trunk(const int32_t* tokens, int T, const Seg* segs, int n_segs, bool keep, float* out) {
     for (int t = 0; t < T; t++)
         if (tokens[t] < 0 || tokens[t] >= V)
             throw std::runtime_error("token out of range");
-    if (pos < 0 || pos + T > ctx)
-        throw std::runtime_error("position out of range");
+    for (int g = 0; g < n_segs; g++)
+        if (segs[g].pos < 0 || segs[g].pos + segs[g].rows > ctx)
+            throw std::runtime_error("position out of range");
+    windowed = !keep;
     embed(tokens, T);
     embed_wide(embed_dev, residual, T, s);
     for (const auto& l : layers) {
@@ -796,14 +820,14 @@ void Engine::trunk(const int32_t* tokens, int T, int pos, bool keep, float* out)
             read_norm(l.sc, residual, cut, T, s);
             pick(l, cut, T);
         }
-        mix(l, T, pos, keep);
+        mix(l, T, segs, n_segs, keep);
         if (l.expert >= 0)
             send(l, T);
         if (!l.hidden)
             continue;
         read_norm(l.ff, residual, x, T, s);
-        project_rows(l.w1, x, H, feed, l.hidden, T, true);
-        project_rows(l.w2, feed, l.hidden, y, H, T);
+        project_any(l.w1, x, H, feed, l.hidden, T, true);
+        project_any(l.w2, feed, l.hidden, y, H, T);
         if (l.expert >= 0)
             collect(l, T);
         write(l.ff, residual, y, l.expert >= 0 ? extra : nullptr, T, s);
@@ -829,6 +853,8 @@ void Engine::feed_cells(const float* before, const int32_t* tokens, int T, int p
 void Engine::draft_step(const float* before, int32_t token, int pos) {
     auto& l = mtp.layer;
     float *in = residual, *mid = residual + H, *out = residual + 2 * H;
+    windowed = true;
+    const Seg one{at, 0, 1, pos};
     embed(&token, 1);
     embed_plain(embed_dev, x, 1, s);
     norm(mtp.norm_e, nullptr, x, H, feed, 2 * H, H, 1, s);
@@ -837,7 +863,7 @@ void Engine::draft_step(const float* before, int32_t token, int pos) {
     norm(l.pre, nullptr, in, H, cut, H, H, 1, s);
     pick(l, cut, 1);
     norm(mtp.norm_a, nullptr, in, H, x, H, H, 1, s);
-    attention(l, 1, pos);
+    attention(l, 1, &one, 1);
     send(l, 1);
     add(mid, in, y, nullptr, H, 1, s);
     norm(mtp.norm_f, nullptr, mid, H, x, H, H, 1, s);
