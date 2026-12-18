@@ -96,7 +96,9 @@ struct Bank {
     int resident;
 };
 void append(Bank, const float* k, const float* v, int ldk, const float* idx, int pos, int T, cudaStream_t);
-void score_cells(Bank, const float* iq, const float* iw, int ldw, float* score, int ld, int pos, int T, cudaStream_t);
+/// The index queries in MMA order, T rows of four BF16 heads, reused by every cell tile.
+void pack_index_queries(const float* iq, B* packed, int T, cudaStream_t);
+void score_cells(Bank, const B* packed, const float* iw, int ldw, float* score, int ld, int pos, int T, cudaStream_t);
 /// The kSelect cells each of T rows reads; a long row among few is split over several blocks (`scratch`, of
 /// select_scratch_bytes(T) for up to T rows; with less, the whole row in one block). The same cells either way.
 void select_cells(const float* score, int ld, int* cells, int pos, int T, void* scratch, size_t scratch_bytes, cudaStream_t);

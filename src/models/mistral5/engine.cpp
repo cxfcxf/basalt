@@ -614,9 +614,12 @@ void Engine::attention(const Layer& l, int T, const Seg* segs, int n_segs) {
     bool sparse = false;
     for (int g = 0; g < n_segs; g++)
         sparse |= segs[g].pos + segs[g].rows > kSelect;
+    // The normalized rows are dead after the query projection. Reuse their space for the packed queries.
+    auto* packed = reinterpret_cast<B*>(cut);
     if (sparse) {
         norm(l.qn, l.qb, x, H, cut, H, H, T, s);
         project_any(l.iq, cut, H, iq, 512, T);
+        pack_index_queries(iq, packed, T, s);
     }
     for (int g = 0; g < n_segs; g++) {
         const Seg& sg = segs[g];
@@ -647,7 +650,7 @@ void Engine::attention(const Layer& l, int T, const Seg* segs, int n_segs) {
             const size_t row = size_t(r0 + r);
             const bool pick = cell + n > kSelect;
             if (pick) {
-                score_cells(read, iq + row * 512, ikw + row * 132 + 128, 132, scores, stride, cell, n, s);
+                score_cells(read, packed + row * 512, ikw + row * 132 + 128, 132, scores, stride, cell, n, s);
                 select_cells(scores, stride, cells, cell, n, select_scratch, select_bytes, s);
                 if (spilled && window)
                     gather(own, cells, kv_near, cell, n, s);
