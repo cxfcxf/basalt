@@ -31,9 +31,10 @@ namespace basalt::models::mistral5 {
 
 constexpr int kStage = 4;   // pinned staging slots for a call's tokens and positions
 constexpr int64_t kFarGrain = 32768;   // --kv-resident: far positions page-locked at a time (whole pages of every row size)
-/// The canonical prompt grid with other slots running (prefill_window_rows): a read's chunks end at multiples of it, the
-/// prompt path's widest chunk (PromptPath::kMaxChunk), so a prompt's chunks are the same alone and beside other slots.
-constexpr int kGridRows = 16384;
+/// The canonical prompt grid with several slots (prefill_window_rows): a read's chunks end at multiples of it, so a prompt's
+/// chunks are the same alone and beside other slots, whose windows run between two. Half the prompt path's widest chunk
+/// (PromptPath::kMaxChunk, one slot's): the others wait half as long, for about 15% of the read's speed.
+constexpr int kGridRows = 8192;
 
 /// The forward's scratch for `R` rows (a decode window's, or a prompt slice's).
 struct Work {
@@ -154,12 +155,7 @@ public:
     model::Result running_restored(int64_t pos, const uint8_t* head) override;
     size_t cells_bytes(int64_t positions) const override {
         size_t n = (size_t) positions * (size_t) cs_;
-        if (resident_) {   // and the key/value rows, on the card and in RAM
-            const int64_t near = std::min(positions, resident_), far = positions - near;
-            n += (size_t) near * (size_t) kcs_;
-            for (const SdsaCache& c : caches_) n += (size_t) far * kv_row_bytes(c.fmt);
-            if (mtp_cache_.far) n += (size_t) far * kv_row_bytes(mtp_cache_.fmt);
-        }
+        if (resident_) n += (size_t) positions * (size_t) kcs_;   // and the key/value rows, on the card and in RAM
         return n;
     }
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;

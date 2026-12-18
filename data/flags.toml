@@ -243,7 +243,7 @@ elastic-prefill.flag = {models = ["deepseek41"]}
 elastic-prefill.help = "reuse prompt workspaces to fit larger chunks with --elastic-expert-cache"
 elastic-prefill.doc = {type = "boolean", default = "off", text = "Requires `elastic-expert-cache`. For long DeepSeek peer prompts with MMQ experts, reuse temporary buffers between attention and routed experts. Allow 2,048 or 4,096 tokens per chunk with at least 768 MiB left free or the configured reserve, whichever is larger. Smaller chunks remain available."}
 elastic-decode.flag = {models = ["deepseek41", "mistral5"]}
-elastic-decode.help = "interleave RAM experts across NUMA nodes (DeepSeek: with --elastic-expert-cache)"
+elastic-decode.help = "interleave RAM experts across NUMA nodes (a model with --elastic-expert-cache needs it)"
 elastic-decode.doc = {type = "boolean", default = "off", text = "DeepSeek: requires `elastic-expert-cache`. On Linux with a single peer and MMQ experts, spread host expert weights across the allowed NUMA nodes at load. Supports equal capacities and a mix of full and half capacities. Retains explicit host memory policies. With `draft-log`, log per-window expert placement and host waits for the CPU and peer in the engine log. Mistral 5 Nano: interleaves its experts' RAM homes the same way, nothing else."}
 draft-experts.flag = {value = "N", type = "int", default = 32, models = ["deepseek41", "ernie55"]}
 draft-experts.help = "a DSpark drafter's experts per stage, by model (docs/configuration): one that keeps\nthe N most routed by the shipped ranking takes 32, 64, 96 or 128 (default {default}; 0 = all);\none that caches hot experts on the main card takes its slots, 0 to 128 (more is 128;\ndefault and any negative N: sized by the card's free VRAM)"

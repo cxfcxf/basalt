@@ -84,6 +84,10 @@ layer on a 32 GB card), placed by the shared expert tier.
   16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
   `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. What the cells take comes out
   of the copies: at 16,384 positions the card holds 270 of 512 experts a layer, at 1,048,576 positions 209.
+- **`--kv-resident N`:** each slot keeps the key/value rows of its first N positions on the card (N at least 4,096) and the
+  rest in page-locked RAM, taken as the conversation grows; every position's indexer keys (1.3 KB a position) stay on the
+  card. A window copies the far rows it picks to the card, a prompt chunk each layer's far rows at once. The KV pool then
+  holds the whole context for every slot, not for one. The output is the resident cache's with the experts in the same places.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs.
 
@@ -128,7 +132,9 @@ rate that falls with the length.
 ## Two cards
 
 `--gpu-mode peer` puts the experts' blocks of layers on up to three peer cards beside the main one; the speed tables below
-use one peer. A layer split (`--gpu-mode split`) is not available, and a start that asks for it or for a fifth card is refused.
+use one peer. An Ada or Ampere card serves in a `-DPEER_ADA=ON` / `-DPEER_AMPERE=ON` build. In a prompt the peers compute the
+experts that live on them (the rows and their weighted sums cross the bus, not the weights); when a peer has no room for a
+chunk's rows its experts are copied to the main card instead, and the start log says so. A layer split (`--gpu-mode split`) is not available, and a start that asks for it or for a fifth card is refused.
 A peer trades activations with the main card over PCIe on every token, so its link sets what it adds: the tables below have
 both cards on PCIe 5.0 x8, where the peer adds about 7% to conversation decode, and a [community run](../community.md) with the
 peer on PCIe 4.0 x4 (6.8 GB/s) decoded 17% slower than the main card alone.
@@ -139,6 +145,8 @@ peer on PCIe 4.0 x4 (6.8 GB/s) decoded 17% slower than the main card alone.
 - `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
   and not loaded.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
+- `--kv-resident N`: the positions whose key/value rows stay on the card, a slot (default 0: all; see Memory).
+- `--elastic-decode`: the experts' RAM homes interleaved across the machine's NUMA nodes (Linux).
 
 ## Speed
 

@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
 #include <cstdio>
 #include <mutex>
 
@@ -20,36 +21,42 @@ namespace basalt::models::mistral5 {
 
 namespace {
 constexpr int kCellFormat = 0x4d35;   // a conversation image of this model's cells: the range's bytes as they lie
-constexpr int kSplitFormat = 0x4d36;  // --kv-resident's: the indexer range's bytes, then the key/value rows (below)
+constexpr int kSplitFormat = 0x4d37;  // --kv-resident's: the indexer range's bytes, then the key/value rows (below)
 
-// --kv-resident's key/value rows of `positions` positions as one image: the card's range (min(positions, resident)
-// positions at its stride), then each cache's far rows packed. `to_image`: card and RAM into the image, else back.
+// --kv-resident's key/value rows as one image, a position's rows of every cache side by side as in the card's range (stride
+// kcs), so a prefix of it is the image of the prefix: the disk tier cuts and shares images by position. Positions from
+// `resident` on come from (to_image) or go to each cache's packed rows in RAM; `at` and `n` a span of the image's bytes there.
+void far_span(uint8_t* img, size_t at, size_t n, int64_t resident, int64_t kcs, const uint8_t* kv_cells,
+              const std::vector<SdsaCache*>& caches, bool to_image) {
+    const size_t stride = (size_t) kcs, end = at + n;
+    for (SdsaCache* c : caches) {
+        const size_t rb = kv_row_bytes(c->fmt), off = (size_t) (c->kv - kv_cells);
+        for (size_t p = at / stride; p * stride < end; ++p) {
+            const size_t lo = std::max(at, p * stride + off), hi = std::min(end, p * stride + off + rb);
+            if (lo >= hi) continue;
+            uint8_t* far = c->far + (p - (size_t) resident) * rb + (lo - p * stride - off);
+            if (to_image) std::memcpy(img + (lo - at), far, hi - lo);
+            else std::memcpy(far, img + (lo - at), hi - lo);
+        }
+    }
+}
 bool split_rows(core::ConversationBuffer& img, int64_t positions, int64_t resident, int64_t kcs, uint8_t* kv_cells,
                 const std::vector<SdsaCache*>& caches, bool to_image) {
-    const int64_t near = std::min(positions, resident), far = positions - near;
-    const size_t near_bytes = (size_t) near * (size_t) kcs;
-    bool ok = img.visit(0, near_bytes, [&](uint8_t* p, size_t n, size_t at) {
+    const size_t near = (size_t) std::min(positions, resident) * (size_t) kcs, all = (size_t) positions * (size_t) kcs;
+    const bool ok = img.visit(0, near, [&](uint8_t* p, size_t n, size_t at) {
         return core::device_copy(to_image ? p : kv_cells + at, to_image ? kv_cells + at : p, n,
                                  to_image ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice) == cudaSuccess;
     });
-    size_t off = near_bytes;
-    for (SdsaCache* c : caches) {
-        if (!ok || far <= 0) break;
-        const size_t bytes = (size_t) far * kv_row_bytes(c->fmt);
-        ok = img.visit(off, bytes, [&](uint8_t* p, size_t n, size_t at) {
-            if (to_image) std::memcpy(p, c->far + at - off, n);
-            else std::memcpy(c->far + at - off, p, n);
-            return true;
-        });
-        off += bytes;
-    }
-    return ok;
-}
-size_t split_bytes(int64_t positions, int64_t resident, int64_t kcs, const std::vector<SdsaCache*>& caches) {
-    const int64_t near = std::min(positions, resident), far = positions - near;
-    size_t n = (size_t) near * (size_t) kcs;
-    for (SdsaCache* c : caches) n += (size_t) std::max<int64_t>(far, 0) * kv_row_bytes(c->fmt);
-    return n;
+    return ok && img.visit(near, all - near, [&](uint8_t* p, size_t n, size_t at) {
+        constexpr size_t kPart = 8ull << 20;   // gigabytes for a long conversation: a few threads
+        const size_t parts = std::clamp<size_t>(n / kPart, 1, 8), step = (n + parts - 1) / parts;
+        std::vector<std::thread> t;
+        for (size_t i = 1; i < parts; ++i)
+            t.emplace_back([&, i] { far_span(p + i * step, at + i * step, std::min(step, n - i * step), resident, kcs, kv_cells, caches, to_image); });
+        far_span(p, at, std::min(step, n), resident, kcs, kv_cells, caches, to_image);
+        for (std::thread& x : t) x.join();
+        return true;
+    });
 }
 }
 
@@ -261,7 +268,7 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
         return {model::Status::Error, "mistral5: reading the cells back failed"};
     if (resident_) {
         const auto caches = far_caches();
-        k.v.resize_for_overwrite(split_bytes(positions, resident_, kcs_, caches));
+        k.v.resize_for_overwrite((size_t) positions * (size_t) kcs_);
         if (!split_rows(k.v, positions, resident_, kcs_, kv_cells_, caches, true))
             return {model::Status::Error, "mistral5: reading the key/value rows back failed"};
     }
@@ -273,7 +280,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "mistral5: positions past the context"};
     if (kv.size() != 1 || kv[0].format != (resident_ ? kSplitFormat : kCellFormat) || kv[0].cells != positions ||
         kv[0].head_dim != cs_ || kv[0].k.size() < (size_t) positions * (size_t) cs_ ||
-        (resident_ && kv[0].v.size() < split_bytes(positions, resident_, kcs_, far_caches())))
+        (resident_ && kv[0].v.size() < (size_t) positions * (size_t) kcs_))
         return {model::Status::Error, "mistral5: a parked conversation has other cells"};
     if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
