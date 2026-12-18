@@ -522,82 +522,84 @@ __device__ __forceinline__ uint32_t order_key(float f) {
 struct TopShared {
     uint32_t hist[256];
     uint32_t prefix, want;
-    int warp_cnt[kTopThreads / 32], wt[kTopThreads / 32];
-    int base;
+    uint32_t counts[kTopThreads / 32];
 };
 // The `take` of the n elements that rank first (a larger key first, the lower index on a tie): out(rank, i) for each,
 // ranks in index order. elem(i, key) gives an element's key, or false for a hole.
 template <class Elem, class Out>
 __device__ __forceinline__ void top_select(TopShared& sm, int64_t n, uint32_t take, Elem elem, Out out) {
+    constexpr unsigned full = 0xffffffffu;
+    static_assert(kTopThreads == 32 * 32);
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     uint32_t pre = 0, mask = 0, want = take;
     for (int shift = 24; shift >= 0; shift -= 8) {
-        for (int i = threadIdx.x; i < 256; i += kTopThreads)
-            sm.hist[i] = 0;
+        if (threadIdx.x < 256)
+            sm.hist[threadIdx.x] = 0;
         __syncthreads();
         for (int64_t i = threadIdx.x; i < n; i += kTopThreads) {
             uint32_t k;
-            if (elem(i, k) && (k & mask) == pre)
-                atomicAdd(&sm.hist[(k >> shift) & 255u], 1u);
+            if (elem(i, k) && (k & mask) == pre) {
+                const unsigned digit = (k >> shift) & 255u;
+                const unsigned peers = __match_any_sync(__activemask(), digit);
+                if (__ffs(peers) == lane + 1)
+                    atomicAdd(&sm.hist[digit], __popc(peers));
+            }
         }
         __syncthreads();
-        if (threadIdx.x == 0) {
-            uint32_t acc = 0;
-            int d = 255;
-            for (; d > 0; --d) {
-                if (acc + sm.hist[d] >= want)
-                    break;
-                acc += sm.hist[d];
+        // Each lane owns eight bins, in descending order. Only the lane spanning the rank publishes it.
+        if (w == 0) {
+            const int hi = 255 - 8 * lane;
+            uint32_t sum = 0;
+#pragma unroll
+            for (int i = 0; i < 8; i++)
+                sum += sm.hist[hi - i];
+            uint32_t end = sum;
+#pragma unroll
+            for (int i = 1; i < 32; i *= 2) {
+                const unsigned x = __shfl_up_sync(full, end, i);
+                if (lane >= i)
+                    end += x;
             }
-            sm.prefix = pre | uint32_t(d) << shift;
-            sm.want = want - acc;
+            if (end >= want && end - sum < want) {
+                unsigned left = want - (end - sum);
+                int d = hi;
+                while (left > sm.hist[d]) {
+                    left -= sm.hist[d];
+                    --d;
+                }
+                sm.prefix = pre | uint32_t(d) << shift;
+                sm.want = left;
+            }
         }
         __syncthreads();
         pre = sm.prefix;
         want = sm.want;
         mask |= 255u << shift;
-        __syncthreads();
     }
-    // pre: the threshold key; want: the ties to take, the lowest indices first
-    if (threadIdx.x == 0)
-        sm.base = 0;
-    __syncthreads();
-    int ties_taken = 0;
-    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    // Count winners and ties together. A block has at most 1024 of either, so the halves cannot carry.
     const unsigned lt = (1u << lane) - 1u;
+    unsigned base = 0, ties = 0;
     for (int64_t c0 = 0; c0 < n; c0 += kTopThreads) {
         const int64_t i = c0 + threadIdx.x;
         uint32_t k = 0;
         const bool valid = i < n && elem(i, k);
         const bool above = valid && k > pre, tie = valid && k == pre;
-        const unsigned tb = __ballot_sync(0xffffffffu, tie);
+        const unsigned ab = __ballot_sync(full, above), tb = __ballot_sync(full, tie);
         if (lane == 0)
-            sm.wt[w] = __popc(tb);
+            sm.counts[w] = __popc(ab) | (unsigned(__popc(tb)) << 16);
         __syncthreads();
-        int before_t = 0, all_t = 0;
-        for (int j = 0; j < kTopThreads / 32; ++j) {
-            if (j < w)
-                before_t += sm.wt[j];
-            all_t += sm.wt[j];
-        }
-        const bool keep = above || (tie && ties_taken + before_t + __popc(tb & lt) < int(want));
-        const unsigned kb = __ballot_sync(0xffffffffu, keep);
+        const unsigned count = sm.counts[lane];
+        const unsigned before = __reduce_add_sync(full, lane < w ? count : 0u);
+        const unsigned all = __reduce_add_sync(full, count);
         __syncthreads();
-        if (lane == 0)
-            sm.warp_cnt[w] = __popc(kb);
-        __syncthreads();
-        int before = 0, total = 0;
-        for (int j = 0; j < kTopThreads / 32; ++j) {
-            if (j < w)
-                before += sm.warp_cnt[j];
-            total += sm.warp_cnt[j];
-        }
-        if (keep)
-            out(sm.base + before + __popc(kb & lt), i);
-        ties_taken += all_t;
-        __syncthreads();
-        if (threadIdx.x == 0)
-            sm.base += total;
-        __syncthreads();
+        const unsigned prior = (before >> 16) + __popc(tb & lt);
+        if (above || (tie && prior < want - ties))
+            out(int(base + (before & 0xffffu) + __popc(ab & lt) + min(prior, want - ties)), i);
+        const unsigned keep = min(all >> 16, want - ties);
+        base += (all & 0xffffu) + keep;
+        ties += keep;
+        if (base == take)
+            break;
     }
 }
 // Block per row, the row whole.

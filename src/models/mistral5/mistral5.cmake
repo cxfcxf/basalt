@@ -10,3 +10,10 @@ set_source_files_properties(src/models/mistral5/cpu_experts.cpp PROPERTIES COMPI
 target_include_directories(model_mistral5 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_mistral5 PUBLIC model tokenizer engine_session session_core kernels kernels_cpu core
                       mistral5_experts cublas_library ${_gpu_runtime_target})
+
+if(BUILD_TESTING)
+  add_executable(mistral5_select_test tests/models/mistral5/select_test.cpp)
+  target_include_directories(mistral5_select_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(mistral5_select_test PRIVATE model_mistral5)
+  basalt_gpu_test(NAME mistral5_select_test COMMAND mistral5_select_test)
+endif()
