@@ -85,6 +85,14 @@ public:
 
 
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
+        if (row.id == model::Flag::elastic_prefill) {
+            o.elastic_prefill = true;
+            return true;
+        }
+        if (row.id == model::Flag::elastic_expert_cache) {
+            o.elastic_expert_cache = true;
+            return true;
+        }
         if (row.id != model::Flag::draft_experts) return false;
         o.draft_experts = (int) value.number;
         return true;
@@ -120,6 +128,16 @@ public:
         if (o.spec >= 2 && o.spec_oracle.empty() && !drafter && o.suffix_draft <= 0) {
             basalt::log::warn("basalt deepseek41", "--spec %d off: the pack has no dspark/gguf section", o.spec);
             o.spec = 0;
+        }
+        if (o.elastic_prefill && !o.elastic_expert_cache) {
+            basalt::log::error("basalt deepseek41", "--elastic-prefill requires --elastic-expert-cache");
+            return 2;
+        }
+        if (o.elastic_expert_cache && (o.gpu_mode != "peer" || o.drafter_device >= 0 ||
+                                       o.kv_floor != 0 || o.expert_cache > 0 || o.diag_tier_vram >= 0)) {
+            basalt::log::error("basalt deepseek41", "--elastic-expert-cache requires --gpu-mode peer, automatic expert sizing, "
+                               "a growing KV pool and the default drafter placement");
+            return 2;
         }
         const bool meta = opened && file.load_meta(err);
         const core::Json* kv = meta ? file.meta().get("gguf_kv") : nullptr;

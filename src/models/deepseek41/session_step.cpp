@@ -205,9 +205,33 @@ bool Session::enqueue_tail(int il, int64_t pos, void* st, int T) {
     return true;
 }
 
+// stage_token has mapped KV and finished any reclaim. Before publishing the
+// routing tables, give cold graphs room even if KV itself never had to borrow.
+bool Session::prepare_graph_room(int T) {
+    if (head_graph(0, false, T) && !graph_oom_) return true;
+    graph_oom_ = false;
+    core::ExpertTier* tier = m_.shared_tier().tier.get();
+    if (!tier || !tier->partial_lend()) return true;
+    size_t free = 0, total = 0;
+    DS_CUDA(core::gpu_mem_info(&free, &total));
+    if (!ctxp::needs_graph_room(free, tier->free_floor())) return true;
+    // No graph is being captured and no layer still depends on an expert slot.
+    DS_CUDA(cudaDeviceSynchronize());
+    const int64_t before = tier->slots();
+    // lend() asks for the total free bytes above the floor, not the deficit.
+    const bool lent = tier->lend(ctxp::kGraphRoom);
+    size_t after = 0;
+    DS_CUDA(core::gpu_mem_info(&after, &total));
+    if (!lent || ctxp::needs_graph_room(after, tier->free_floor()))
+        basalt::log::warn("basalt deepseek41", "elastic expert cache: only %zu MiB free for width %d graphs", after >> 20, T);
+    else if (before != tier->slots())
+        basalt::log::info("basalt deepseek41", "elastic expert cache: width %d graphs, %zu to %zu MiB free, %lld to %lld copies",
+                          T, free >> 20, after >> 20, (long long) before, (long long) tier->slots());
+    return true;
+}
+
 bool Session::run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T) {
-    const size_t lossy = lossy_ ? (size_t) g_.n_layers * 2 * kMaxWindow : 0;
-    return run_graph(head_g_[lossy + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)],
+    return run_graph(head_graph(il, with_prev_tail, T),
                      [&]() { return enqueue_head(il, pos, token, stream_, with_prev_tail, T); });
 }
 
@@ -308,6 +332,8 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         for (int c = 0; c < nc_; ++c)
             if (!op_[(size_t) c]->stage_token(pos, T, stream_on(c), se)) return fail(se);
     }
+    if (m_.tiers().elastic_expert_cache && dump_dir_.empty() && op_[0]->graph_capable() && !prepare_graph_room(T))
+        return false;
     if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router, on each card's stream
     if (split_ && cs_[(size_t) head_].lossy) cs_[(size_t) head_].lossy->publish_held(cs_[(size_t) head_].stream);
     const bool graphs =

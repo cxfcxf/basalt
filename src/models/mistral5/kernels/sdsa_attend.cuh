@@ -121,6 +121,7 @@ struct KvView {
     size_t stride;
     int resident;
     uint8_t* staged;
+    bool gathered;
 
     __device__ __forceinline__ uint8_t* row(int key, size_t bytes) const {
         if constexpr (Split) {
@@ -198,7 +199,11 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
     const int32_t* sel_r = sel + (size_t) r * top_k;
 
     auto key_at = [&](int32_t t_base, int kk) -> int32_t {
-        return use_sel ? __ldg(sel_r + t_base + kk) : t_base + kk;
+        const int key = use_sel ? __ldg(sel_r + t_base + kk) : t_base + kk;
+        if constexpr (Split) {
+            if (cache.gathered && key >= cache.resident) return cache.resident + r * top_k + t_base + kk;
+        }
+        return key;
     };
     auto load_scales = [&](int32_t t_base, int nt_cur) -> float4 {
         if (tid >= kAttnKeys || tid >= nt_cur) return make_float4(0.f, 0.f, 0.f, 0.f);

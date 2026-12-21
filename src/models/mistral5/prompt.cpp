@@ -46,7 +46,7 @@ size_t input_bytes(const Geometry& g, int64_t rows, bool share) {
 
 }  // namespace
 
-static_assert(PromptPath::kMaxChunk == kGridRows, "a grid chunk is one chunk of the prompt path");
+static_assert(PromptPath::kMaxChunk % kGridRows == 0, "multi-slot windows divide a full chunk");
 
 PromptPath::PromptPath(Mistral5Model& m) : m_(m), w_(std::make_unique<Work>()) {}
 
@@ -109,6 +109,20 @@ bool PromptPath::open_bounce(std::string& err) {
     for (size_t c = 0; c < peers.size(); ++c)
         direct_[c] = reach(m_.device(), peers[c]->device()) && reach(peers[c]->device(), m_.device()) &&
                      core::peer_copy_verified(peers[c]->device(), copy_);
+    // Keep verified peer copies. On host-only links move activations instead of whole experts.
+    const Geometry& g = m_.geo();
+    if (ok && std::none_of(direct_.begin(), direct_.end(), [](char d) { return d != 0; }) &&
+        g.n_latent == kPeerLatent && g.n_ff_exp == kPeerFf) {
+        std::vector<int> cards;
+        for (const auto& p : tier->peers()) cards.push_back(p->device());
+        std::string why;
+        if (peers_->init(m_.device(), cards, kMaxChunk, g.n_used, g.n_moe, g.n_expert, g.clamp, why)) {
+            basalt::log::info("basalt mistral5", "prompt path: the second card computes its own experts' rows");
+            return true;
+        }
+        peers_.emplace();   // release any partial allocations before reserving the host bounce buffers
+        basalt::log::warn("basalt mistral5", "prompt path: the second card's experts are copied to the main card: %s", why.c_str());
+    }
     basalt::log::info("basalt mistral5", "the prompt's staging copies the experts of %d of %zu second cards card to card, the others through the host",
                       (int) std::count(direct_.begin(), direct_.end(), 1), peers.size());
     const size_t bytes = (size_t) 2 * tier->peer_homes() * m_.stage_slot();
@@ -162,7 +176,9 @@ uint64_t PromptPath::reserve_bytes(const Geometry& g, int64_t context) {
     return buffer_bytes(g, context, kHomeChunk) + kMargin;
 }
 
-uint64_t PromptPath::work_bytes(int rows) const { return buffer_bytes(m_.geo(), m_.context(), rows) + m_.tail_bytes(); }
+uint64_t PromptPath::work_bytes(int rows) const {
+    return buffer_bytes(m_.geo(), m_.context(), rows) + m_.tail_bytes() + (peers_->on() ? peers_->main_bytes(rows) : 0);
+}
 
 void* PromptBuffers::take(size_t bytes, bool& ok) {
     if (!ok) return nullptr;
@@ -210,6 +226,7 @@ cudaError_t PromptPath::alloc_all() {
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     blas_ws_ = a(kBlasWorkspace);
+    if (peers_->on()) peers_->main_buffers(rows_, a);
     if (!ok) {
         const cudaError_t status = cudaGetLastError();
         return status == cudaSuccess ? cudaErrorUnknown : status;
@@ -268,7 +285,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         int most = 0;
         for (int l = 0; l < NL; ++l) {
             int n = 0;
-            for (int e = 0; e < NE; ++e) n += tier->locate(l, e).dev == nullptr;
+            for (int e = 0; e < NE; ++e) {
+                const auto src = tier->locate(l, e);
+                n += !src.dev && !(peers_->on() && src.peer);
+            }
             most = std::max(most, n);
         }
         return most;
@@ -391,12 +411,19 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     int reused = 0, ready = 0;
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
+    std::vector<const uint8_t*> there((size_t) NL * NE, nullptr);
+    std::vector<int> card_of((size_t) NL, -1);
     for (int l = 0; l < NL; ++l) {
         int k = 0, nb = 0, tail = stage_n_;
         const int occupied = l < 2 ? 0 : (int) ram_[(size_t) l - 2].size();
         for (int e = 0; e < NE; ++e) {
             const core::ExpertTier::Source src = tier->locate(l, e);
             const uint8_t* dev = src.dev;
+            if (!dev && src.peer && peers_->on()) {
+                there[(size_t) l * NE + e] = src.peer;
+                card_of[(size_t) l] = tier->peer_card_index(l);
+                continue;
+            }
             if (!dev) {
                 dev = tier->lent_copy(l, e, untouched);
                 if (dev) ++reused;
@@ -450,6 +477,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     if (reused)
         basalt::log::info("basalt mistral5", "prompt path: reading %d experts from the unused %llu MiB of the loan", reused,
                           (unsigned long long) (untouched >> 20));
+    if (peers_->on() && !peers_->place(std::move(there), std::move(card_of), err)) {
+        free_all();
+        return false;
+    }
     cudaMemcpyAsync((void*) up_ptrs_, up.data(), up.size() * sizeof(void*), cudaMemcpyHostToDevice, st);
     cudaMemcpyAsync((void*) dn_ptrs_, dn.data(), dn.size() * sizeof(void*), cudaMemcpyHostToDevice, st);
     if (cudaStreamSynchronize(st) != cudaSuccess) {

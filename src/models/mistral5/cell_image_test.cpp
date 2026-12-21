@@ -98,9 +98,11 @@ void sizing() {
     check(split.stage == (context - 8192) * 528 && split.host_tail == (context - 8192) * 5248, "streamed tail");
     check(plan(context - 1, false).host_tail == kKvPage * 4224, "last partial page without MTP");
     req.sessions = 4;
-    check(plan(16384).pool == plan(0).pool && plan(16384).host_tail == (context - 16384) * 5248,
-          "one full slot still needs a tail when all prefixes fill the pool");
-    check(plan(63).host_tail == 35ull * kKvPage * 5248, "separate partial pages");
+    const Sizing four = plan(8192);
+    check(four.pool == 4 * split.pool && four.host_tail == 4 * split.host_tail, "full capacity for every slot");
+    check(four.stage == split.stage && four.gather == (uint64_t) four.batch_rows * g.top_k * 1024,
+          "shared staging and batched decode scratch");
+    check(plan(63).host_tail == 4ull * 32 * kKvPage * 5248, "separate partial pages");
 }
 
 void staging() {

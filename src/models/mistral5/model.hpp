@@ -150,7 +150,7 @@ public:
     PromptPath& prompt() const { return *prompt_; }
     BatchScratch& batch() const { return *batch_; }
     bool shared_init(std::string& err);
-    /// The sessions' KV pool: one conversation of the whole context's cells and every slot's state (continuous.md).
+    /// The sessions' KV pool: one shared context or a full context per streamed slot and every slot's state (continuous.md).
     core::SharedKvPool& kv_pool() const { return kv_pool_; }
     int reserve_mib() const { return reserve_mib_; }
     /// Soft device-byte reserve KV growth tries to leave free for a prompt chunk: a full-width chunk's buffers and the
@@ -192,6 +192,7 @@ private:
     float *readout_ = nullptr, *output_norm_ = nullptr;
     uint64_t weight_bytes_ = 0;
     int64_t resident_ = 0;
+    size_t gather_bytes_ = 0;
     KvFmt kv_ = KvFmt::Fp8;
     int device_ = 0, fd_ = -1;
     int64_t ctx_ = kDefaultContext;
@@ -231,7 +232,7 @@ struct Sizing {
     int slots = 1, batch_rows = 0, verify_rows = kRows;
     uint64_t cells = 0, pool = 0, need = 0, lendable = 0;
     int64_t resident = 0;
-    uint64_t host_tail = 0, stage = 0, per_token = 0;
+    uint64_t host_tail = 0, stage = 0, gather = 0, per_token = 0;
 };
 Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req);
 /// The bytes of the largest expert slot (256-byte aligned) of the layers the tier holds.

@@ -253,6 +253,7 @@ struct SdsaCache {
     int resident = 0;         ///< first mapped position
     uint8_t** pages = nullptr;
     uint8_t* staged = nullptr;   ///< optional packed prompt copy of rows from resident on
+    uint8_t* gathered = nullptr;   ///< decode scratch [rows][top_k] for selected mapped rows only
     KvRows rows() const { return {kv, pages}; }
 };
 constexpr int64_t kv_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kv_row_bytes(c.fmt); }

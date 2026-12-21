@@ -704,6 +704,17 @@ void test_attend_and_q8_parity(cudaStream_t st) {
             ck(cudaStreamSynchronize(st), "split table");
             expect(host(static_cast<const uint8_t*>(d_q8_fused), nb4) == b_ref, "mapped multi-slot q8 bits");
 
+            a.c.gathered = zeros<uint8_t>((size_t) 16 * kTop * kv_row_bytes(fmt));
+            ck(cudaMemsetAsync(d_q8_fused, 0, nb4, st), "clear gathered output");
+            sdsa_attend_q8_1(d_q, ld_q, d_qpos, d_sel, 4, kHeads, kTop, scale, a.c, n_keys, d_scr, d_q8_fused, st, d_tab);
+            ck(cudaStreamSynchronize(st), "gathered table");
+            expect(host(static_cast<const uint8_t*>(d_q8_fused), nb4) == b_ref, "gathered multi-slot q8 bits");
+            sdsa_attend(d_q, ld_q, d_qpos, d_sel, 16, kHeads, kTop, scale, a.c, n_keys, d_scr, d_out, st);
+            ck(cudaStreamSynchronize(st), "gathered single cache");
+            const auto single = host(d_out, h16.size());
+            expect(std::memcmp(single.data(), h16.data(), h16.size() * sizeof(float)) == 0, "gathered solo attention bits");
+            cudaFree(a.c.gathered);
+            a.c.gathered = nullptr;
             const size_t bytes = kv_row_bytes(fmt);
             const auto packed = host(cache.kv, (size_t) n_keys * bytes);
             const auto prefix = host(a.c.kv, (size_t) a.c.resident * a.c.cs);

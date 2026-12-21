@@ -30,9 +30,8 @@
 namespace basalt::models::mistral5 {
 
 constexpr int kStage = 4;   // pinned staging slots for a call's tokens and positions
-/// The canonical prompt grid with other slots running (prefill_window_rows): a read's chunks end at multiples of it, the
-/// prompt path's widest chunk (PromptPath::kMaxChunk), so a prompt's chunks are the same alone and beside other slots.
-constexpr int kGridRows = 16384;
+/// Let other slots run after half a full prompt chunk. Keep the wider single-slot path.
+constexpr int kGridRows = 8192;
 
 struct CellImage;
 
@@ -120,6 +119,7 @@ struct BatchScratch {
     kernels::SamplerParams rows_p[kBatchCap];   // the slots' settings batch_draw_together found for this window
     uint64_t stage_n = 0;
     std::vector<void*> bufs;
+    uint8_t* gathered = nullptr;   // selected mapped KV rows shared by solo and batched windows
     model::BatchShared shared;
     ~BatchScratch();
 };

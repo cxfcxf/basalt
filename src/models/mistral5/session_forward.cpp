@@ -225,6 +225,7 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
             w.kv_stage_end = tail;
             sc.staged = w.kv_stage;
         }
+        if (use_q8 && sc.pages && kb > sc.resident) sc.gathered = m_.batch().gathered;
         uint32_t* k_panels = nullptr;
         float* q_panels = nullptr;
         const int64_t pos_end = std::min(kb, backed_);
@@ -233,28 +234,34 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         const int nr_panel = (nrows / 32) * 32;
         const int limit = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(kb, 1)));
         const int pass = !use_q8 && nrows > limit ? sdsa_pass_rows(limit, stream_) : limit;
-        for (int r0 = row0; r0 < row0 + nrows; r0 += pass) {   // the scores' scratch holds a pass
-            const int n = std::min(pass, row0 + nrows - r0);
-            const int lead = (k_panels && q_panels) ? std::min(n, (32 - (r0 & 31)) & 31) : n;
-            const int p_off = r0 + lead;
-            const int n_panel = (k_panels && q_panels && p_off < nr_panel)
-                                    ? (std::min(n - lead, nr_panel - p_off) / 32) * 32
-                                    : 0;
-            if (n_panel > 0) {
-                if (lead > 0)
-                    idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, lead, H, g_.top_k,
-                               sc, kb, w.scores, kb, stream_);
-                idx_panel_scores(q_panels + (size_t) p_off * g_.idx_dim, w.qw + (size_t) p_off * H, pos + p_off,
-                                 n_panel, g_.top_k, k_panels, (int) pos_end, w.scores + (size_t) lead * kb, kb, stream_);
-                const int done = lead + n_panel;
-                if (done < n)
-                    idx_scores(w.qf + (size_t) (r0 + done) * H * g_.idx_dim, w.qw + (size_t) (r0 + done) * H,
-                               pos + r0 + done, n - done, H, g_.top_k, sc, kb, w.scores + (size_t) done * kb, kb, stream_);
-            } else {
-                idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc, kb,
-                           w.scores, kb, stream_);
+        // Score in scratch-sized passes and launch attention over their combined selections.
+        const int wide = use_q8 ? pass : w.pass;
+        for (int r0 = row0; r0 < row0 + nrows; r0 += wide) {
+            const int count = std::min(wide, row0 + nrows - r0);
+            for (int r = r0; r < r0 + count; r += pass) {
+                const int n = std::min(pass, r0 + count - r);
+                const int lead = (k_panels && q_panels) ? std::min(n, (32 - (r & 31)) & 31) : n;
+                const int p_off = r + lead;
+                const int n_panel = (k_panels && q_panels && p_off < nr_panel)
+                                        ? (std::min(n - lead, nr_panel - p_off) / 32) * 32
+                                        : 0;
+                if (n_panel > 0) {
+                    if (lead > 0)
+                        idx_scores(w.qf + (size_t) r * H * g_.idx_dim, w.qw + (size_t) r * H, pos + r, lead, H, g_.top_k,
+                                   sc, kb, w.scores, kb, stream_);
+                    idx_panel_scores(q_panels + (size_t) p_off * g_.idx_dim, w.qw + (size_t) p_off * H, pos + p_off,
+                                     n_panel, g_.top_k, k_panels, (int) pos_end, w.scores + (size_t) lead * kb, kb, stream_);
+                    const int done = lead + n_panel;
+                    if (done < n)
+                        idx_scores(w.qf + (size_t) (r + done) * H * g_.idx_dim, w.qw + (size_t) (r + done) * H,
+                                   pos + r + done, n - done, H, g_.top_k, sc, kb, w.scores + (size_t) done * kb, kb, stream_);
+                } else {
+                    idx_scores(w.qf + (size_t) r * H * g_.idx_dim, w.qw + (size_t) r * H, pos + r, n, H, g_.top_k, sc, kb,
+                               w.scores, kb, stream_);
+                }
+                idx_topk(w.scores, kb, pos + r, n, g_.top_k, kb, w.sel + (size_t) (r - r0) * g_.top_k, w.top_scr, stream_);
             }
-            idx_topk(w.scores, kb, pos + r0, n, g_.top_k, kb, w.sel, w.top_scr, stream_);
+            const int n = count;
             if (use_q8)
                 sdsa_attend_q8_1(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc, kb,
                                  w.attn_scr, static_cast<uint8_t*>(w.xq) + (size_t) r0 * q8_row_bytes, stream_);
@@ -277,7 +284,8 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                      stream_);
             most = std::max(most, sg.keys);
         }
-        const SdsaCache& c0 = seg_cache(segs_[0], state);
+        SdsaCache c0 = seg_cache(segs_[0], state);
+        if (c0.pages && most > c0.resident) c0.gathered = m_.batch().gathered;
         sdsa_attend_q8_1(w.proj, ld, pos, w.sel, rows, g_.n_head, g_.top_k, scale, c0, most, w.attn_scr, w.xq, stream_,
                          m_.batch().row_kv + (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap);
     }
@@ -299,7 +307,10 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
     if (w.prompt_rows(rows)) {   // a prompt chunk: the products on the tensor cores, every expert on the card or staged
         prompt_->route(x, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw, w.lat, stream_);
-        prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
+        PeerPrompt& peers = prompt_->peers();
+        const bool away = peers.takes(mw.layer);   // a second card computes the rows of its own experts (moe_finish joins them)
+        if (away) peers.send(mw.layer, w.ids, w.rw, w.lat, rows, stream_);
+        prompt_->experts(mw.layer, w.lat, away ? peers.own() : w.ids, rows, w.ex_rows, stream_);
     } else {
         const int32_t* ids = moe_route(w, mw, x, rows, ring);
         decode_own(w, mw, rows, ids);
@@ -314,7 +325,13 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
                             warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0);
     else if (!w.prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
         m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
-    latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
+    if (w.prompt_rows(rows) && prompt_->peers().takes(mw.layer)) {
+        PeerPrompt& peers = prompt_->peers();
+        peers.run();   // the main card has the block's mixer and shared expert queued by now
+        latent_combine_part(w.ex_rows, w.rw, peers.own(), peers.join(stream_), rows, k, mw.lat_norm, g_.rms_eps, w.latn, stream_);
+    } else {
+        latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
+    }
     bf16(w, mw.lat_up.w, E, LT, w.latn, rows, out, E);
 }
 

@@ -63,6 +63,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   of up to 16,384 rows. Up to three chunks share a pass (fewer when the card has no room for the extra chunks' residual
   streams, about 0.56 GiB each, or when a full chunk cannot fit and smaller chunks share it). Each layer stages its experts
   once for the pass while each chunk keeps its own residual streams and positions.
+  Chunks of at least 8,192 rows can use 256 MiB for index scores. Smaller chunks use up to 64 MiB at 1M context.
+  Attention processes up to 1,024 rows together even when scoring needs several passes.
   A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
   The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
   int8 tensor cores against their MXFP4 bytes in place; the DeltaProduct state is kept as the rows go. Shorter reads run
@@ -83,9 +85,11 @@ If the startup log shows expert homes on the main card and long prompts fall bac
 - **Decode:** the card computes its resident experts from a table of their weights. Rows routed to the CPU pool go
   through mapped memory while the card computes its own. When there is room for copies, experts a conversation keeps
   routing to can replace cached copies of experts it stopped using.
-- **Prompt:** a chunk reads every expert on the card. Each layer's off-card experts are copied to staging on the card
-  two layers ahead of the products. Experts on a second card travel directly when peer access and a test copy succeed,
-  otherwise through a page-locked host buffer. The expert hidden rows reuse the mixer's projection buffer, and DeltaProduct and
+- **Prompt:** the main card stages host experts two layers ahead and copies peer experts directly when peer access
+  and a test copy succeed. On host-only links Nano sends routed activations to the peer for computation when its
+  buffers fit, falling back to staging through page-locked host memory. With multiple slots, an 8,192-row window
+  lets other slots decode between prompt chunks.
+  The expert hidden rows reuse the mixer's projection buffer, and DeltaProduct and
   sparse attention share scratch because only one runs in each block. The buffers and staging can borrow VRAM from
   cached copies until decode starts. Expert homes stay in place. If even a 512-row chunk cannot fit, the engine
   returns the borrowed memory and reads the remaining rows in smaller decode windows. This is slower and logs a warning.
@@ -105,11 +109,12 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   that the full context fits at startup. Fixed placements and expert homes still reserve the full amount.
 - **Streaming:** set `--kv-resident N` to keep the first N positions of each slot and all index keys on the card.
   The remaining K/V rows grow and shrink in pinned RAM in pages of 2,048 positions (10.25 MiB each with MTP).
-  The plan leaves room for those pages before placing experts. The shared GPU pool shrinks when N times the slot
-  count is below the context limit. Zero (default) or N at least the context limit keeps everything resident.
-  Decode reads selected rows across the bus, which can slow generation. Prompt buffers include space for one layer's
-  entire tail even for short prompts. With MTP, a 1,048,576 context and N = 20,480, that buffer takes about 518 MiB.
-  The aligned index keys grow to 1,296 MiB on the main card as the conversation fills the context.
+  The plan leaves room for these pages per slot before placing experts. Decode gathers selected rows into
+  shared GPU scratch once per layer. Prompt chunks in a pass share one layer's staged tail and copy only new rows.
+  Each streamed slot can grow to a full context, subject to available device memory. With MTP, a 1,048,576 context
+  and N = 32,768, each slot can use 1,296 MiB for index keys and 5,084 MiB of pinned RAM. Prompt buffers include
+  a shared 511.5 MiB staging area even for short prompts. Zero or N at least the context limit keeps the shared
+  resident pool.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.

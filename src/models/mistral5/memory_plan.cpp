@@ -212,7 +212,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                           req.gpus.mode == program::GpuMode::Peer ? &peers : nullptr);
     // the start's own bytes beside the tier, counted after it (the tier's reserve keeps them free)
     model::CardMemory& m = p.cards.front();
-    m.workspace = scratch_bytes(g, sz.batch_rows, sz.verify_rows, want, mtp);
+    m.workspace = scratch_bytes(g, sz.batch_rows, sz.verify_rows, want, mtp) + sz.gather;
     const bool peer = req.gpus.mode == program::GpuMode::Peer && p.cards.size() > 1;
     if (p.why.empty()) {
         m.runtime = kRuntimeBytes - (peer ? kPeerMainLess : 0);

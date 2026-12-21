@@ -303,6 +303,10 @@ bool KernelOps::ensure_tier(std::string& err) {
         return false;
     }
     if (!t->open(r, h_rows_, *reads, err)) return false;
+    if (m_.tiers().elastic_expert_cache)
+        basalt::log::info("basalt deepseek41", "elastic expert cache: %.0f MiB reserved beside copies, %.0f MiB at full context, "
+                          "partial lending %s", (double) r.caches / 1048576.0, (double) m_.context_bytes(card_) / 1048576.0,
+                          t->partial_lend() ? "on" : "off");
     tier_ = t;
     shared.tier = std::move(t);
     return true;

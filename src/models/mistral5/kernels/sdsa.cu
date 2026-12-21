@@ -717,7 +717,7 @@ int top_chunks(int rows, int top_k, int64_t max_keys, cudaStream_t stream) {
 
 template <bool Split>
 KvView<Split> view(const SdsaCache& c) {
-    return {c.rows(), (size_t) kv_stride(c), c.resident, c.staged};
+    return {c.rows(), (size_t) kv_stride(c), c.resident, c.gathered ? c.gathered : c.staged, c.gathered != nullptr};
 }
 
 template <class Launch>
@@ -737,6 +737,21 @@ void dispatch_cache(const SdsaCache& c, int heads, const Launch& launch) {
     else width.template operator()<false>();
 }
 
+// One warp per selected K/V row. Copy from the owning slot's page once before the attention tiles load it.
+__global__ void __launch_bounds__(256) gather_mapped(const int32_t* pos, const int32_t* sel, int top_k, KvRows base,
+                                                    const KvRows* row_kv, int resident, int rb, uint8_t* dst) {
+    const int r = blockIdx.x, j = blockIdx.y * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (j >= top_k || j > pos[r]) return;
+    const size_t pick = (size_t) r * top_k + j;
+    const int key = pos[r] + 1 > top_k ? sel[pick] : j;
+    if (key < resident) return;
+    const int offset = key - resident;
+    const auto pages = row_kv ? row_kv[r].pages : base.pages;
+    const auto* src = pages[offset / kKvPage] + (size_t) (offset % kKvPage) * rb;
+    for (int i = lane; i < rb / 16; i += 32)
+        reinterpret_cast<uint4*>(dst + pick * rb)[i] = reinterpret_cast<const uint4*>(src)[i];
+}
+
 template <bool Q8>
 void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads,
                         int top_k, float scale, const SdsaCache& c, int64_t max_keys, void* scratch, float* out,
@@ -749,6 +764,9 @@ void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const 
     float* outs = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(scratch) +
                                            (((size_t) slice * chunks * kSdsaMaxHeads * sizeof(Part) + 255) & ~(size_t) 255));
     const cudaStream_t st = (cudaStream_t) stream;
+    if (c.pages && c.gathered && max_keys > c.resident)
+        gather_mapped<<<dim3(rows, (top_k + 7) / 8), 256, 0, st>>>(pos, sel, top_k, c.rows(), row_kv, c.resident,
+                                                                    (int) kv_row_bytes(c.fmt), c.gathered);
     for (int r0 = 0; r0 < rows; r0 += slice) {
         const int n = std::min(slice, rows - r0);
         const dim3 agrid((unsigned) chunks, (unsigned) n);

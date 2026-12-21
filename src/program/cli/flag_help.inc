@@ -141,6 +141,8 @@
 "                       list of ids where the engine ships one (none = every token), else int32 ids as\n"
 "                       the converter's --draft-vocab takes them, in place of the pack's list (a\n"
 "                       drafter whose head scores the whole vocabulary refuses it)\n"
+"  --elastic-expert-cache  let the growing KV cache borrow space from expert copies on the main GPU in peer mode\n"
+"  --elastic-prefill    reuse prompt workspaces to fit larger chunks with --elastic-expert-cache\n"
 "  --draft-experts N    a DSpark drafter's experts per stage, by model (docs/configuration): one that keeps\n"
 "                       the N most routed by the shipped ranking takes 32, 64, 96 or 128 (default 32; 0 = all);\n"
 "                       one that caches hot experts on the main card takes its slots, 0 to 128 (more is 128;\n"
