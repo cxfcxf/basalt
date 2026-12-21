@@ -52,6 +52,8 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             }
         }
         prompt_->start(stream_);
+        w.kv_stage_layer = -1;   // a new pass can reuse the scratch for a different slot or position
+        w.prompt_end = pos0 + rows;
         if (S == 1) body(w, rows, 0, keys_of(pos0 + rows - 1), false);
         bool stopped = false;
         for (int bi = 0; S > 1 && bi < (int) m_.blocks().size(); ++bi) {
@@ -68,6 +70,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             for (int s = 0; s < S; ++s) {
                 prompt_->use(s);
                 prompt_->hold(s + 1 < S);
+                w.prompt_end = at(s) + n_of(s);
                 body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi);
             }
         }
