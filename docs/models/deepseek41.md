@@ -182,6 +182,10 @@ size (`include/basalt/spec/draft_policy.hpp`). The block drafts at most one toke
 `--spec N` caps the window (default 6: the last accepted token plus the whole block; at most 8). `--spec 0` turns it off. Each
 drafter stage keeps its 32 most routed experts (`--draft-experts`, default 32; 64, 96, 128 or 0 for all), ranked by
 `data/profiles/deepseek41-dspark-3x128.prof`, the same file for a pack with fewer routed experts of its own. The start line:
+With fewer than all of them kept, the set follows the text: each block is also routed over all 128 experts, and an expert
+asked for more than about twice as often as the least used kept one takes its slot between two blocks (one a block at
+most, read by a thread). Only the proposals change. `BASALT_DSPARK_ADAPT=0` keeps the fixed set; `BASALT_DSPARK_PROF=FILE`
+writes what the full routers asked for.
 
 ```
 basalt deepseek41: drafter on GPU 0: 2.41 GiB, 32 of 128 experts per stage, windows of at most 6 tokens (--spec 0: off)
