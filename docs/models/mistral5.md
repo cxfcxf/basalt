@@ -62,7 +62,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 - **Prompt:** a read longer than 320 rows with off-card experts or 32 rows with all experts on the card runs in chunks
   of up to 16,384 rows. Up to three chunks share a pass (fewer when the card has no room for the extra chunks' residual
   streams, about 0.56 GiB each, or when a full chunk cannot fit and smaller chunks share it). Each layer stages its experts
-  once for the pass while each chunk keeps its own residual streams and positions.
+  once for the pass while each chunk keeps its own residual streams and positions. If even one chunk cannot fit,
+  the engine halves its width and tries to fit the extra streams again at that width.
   Chunks of at least 8,192 rows can use 256 MiB for index scores. Smaller chunks use up to 64 MiB at 1M context.
   Attention processes up to 1,024 rows together even when scoring needs several passes.
   A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
