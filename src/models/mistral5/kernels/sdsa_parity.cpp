@@ -762,7 +762,8 @@ void test_attend_and_q8_parity(cudaStream_t st) {
                 const uint16_t* bp = reinterpret_cast<const uint16_t*>(row) + part * kSdsaHeadDim;
                 for (int d = 0; d < kSdsaHeadDim; ++d) out_v[d] = (double) host_bf16(bp[d]);
             } else {
-                const float* sc = reinterpret_cast<const float*>(row + 2 * kSdsaHeadDim);
+                float sc[4];
+                std::memcpy(sc, row + 2 * kSdsaHeadDim, sizeof(sc));
                 for (int d = 0; d < kSdsaHeadDim; ++d) {
                     const uint8_t c = row[part * kSdsaHeadDim + d];
                     const double raw = fmt == KvFmt::Fp8 ? (double) host_e4m3(c) : (double) (int8_t) c;
@@ -907,7 +908,9 @@ void test_attend_stress(cudaStream_t st) {
         kv_store(dk, dv, kSdsaHeadDim, d_all, (int) n_keys, c, st);
         const auto hkv = host(c.kv, (size_t) n_keys * kv_row_bytes(fmt)); const size_t rb = kv_row_bytes(fmt);
         auto dec = [&](int64_t key, int part, double out_v[kSdsaHeadDim]) {
-            const uint8_t* row = hkv.data() + (size_t) key * rb; const float* sc = reinterpret_cast<const float*>(row + 2 * kSdsaHeadDim);
+            const uint8_t* row = hkv.data() + (size_t) key * rb;
+            float sc[4];
+            std::memcpy(sc, row + 2 * kSdsaHeadDim, sizeof(sc));
             for (int d = 0; d < kSdsaHeadDim; ++d)
                 out_v[d] = (fmt == KvFmt::Fp8 ? (double) host_e4m3(row[part * kSdsaHeadDim + d]) : (double) (int8_t) row[part * kSdsaHeadDim + d]) * (double) sc[part * 2 + (d >= 128)];
         };
@@ -953,6 +956,7 @@ void test_attend_stress(cudaStream_t st) {
 }
 
 #include "sdsa_parity_panels.inc"
+#include "sdsa_parity_tiny.inc"
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -975,6 +979,7 @@ int main(int argc, char** argv) {
         test_idx_scores_parity(st); test_idx_scores_depth(st, do_bench); test_idx_scores_wide(st, do_bench);
         test_idx_panels_parity(st); test_idx_topk_parity(st); test_idx_topk_mixed_depth(st);
         test_attend_and_q8_parity(st); test_attend_h8_parity(st); test_attend_stress(st);
+        test_attend_tiny_weights(st);
         if (do_bench) { run_microbenches(st); bench_idx_topk_depth(st); bench_idx_panels(st); }
     }
     ck(cudaStreamDestroy(st), "cudaStreamDestroy");
