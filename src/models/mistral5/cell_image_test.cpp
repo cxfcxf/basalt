@@ -84,12 +84,12 @@ std::vector<ConversationKv> save(const CellImage& image, int n) {
 
 void sizing() {
     Geometry g;
-    g.blocks.assign(8, Block{0, Kind::Sdsa});
+    g.blocks.assign(8, Block{0, 0, Kind::Sdsa});
     basalt::model::LoadRequest req{};
     constexpr int64_t context = 65536;
     const auto plan = [&](int n, bool mtp = true) {
         req.kv_resident = n;
-        return size_start(g, KvFmt::Fp8, mtp, mtp ? 1 : 0, context, req);
+        return size_start(g, KvFmt::Fp8, mtp, mtp ? 1 : 0, context, req, {}, 0);
     };
     const Sizing full = plan(0), split = plan(8192);
     check(full.pool == plan(context).pool && full.host_tail == 0 && full.stage == 0, "resident plan");
@@ -100,6 +100,12 @@ void sizing() {
     req.sessions = 4;
     const Sizing four = plan(8192);
     check(four.pool == 4 * split.pool && four.host_tail == 4 * split.host_tail, "full capacity for every slot");
+    // several slots always budget a prompt's room, with the streamed rows a pass stages
+    const int64_t kept = req.kv_resident;
+    req.kv_resident = 0;
+    const Sizing whole = size_start(g, KvFmt::Fp8, true, 1, context, req, {}, 0);
+    req.kv_resident = kept;
+    check(four.prompt_room == whole.prompt_room + four.stage && whole.prompt_room > 0, "prompt room holds the staged rows");
     check(four.stage == split.stage && four.gather == (uint64_t) four.batch_rows * g.top_k * 1024,
           "shared staging and batched decode scratch");
     check(plan(63).host_tail == 4ull * 32 * kKvPage * 5248, "separate partial pages");
@@ -181,7 +187,7 @@ void test(bool mtp) {
         const auto restore = [&](int n) {
             std::vector<int32_t> branch(ids.begin(), ids.begin() + n);
             branch.push_back(-1);
-            const auto match = store.best(branch.data(), branch.size(), {}, true);
+            const auto match = store.best(branch.data(), branch.size(), {}, 0);
             check(match.tokens == n, "match checkpoint");
             SavedConversation got;
             if (!store.load(match, got, err)) throw std::runtime_error(err);

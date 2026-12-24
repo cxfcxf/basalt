@@ -16,7 +16,9 @@
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
 #include "basalt/vision/mmproj.hpp"
+#include "basalt/adapter/bank.hpp"
 #include "models/deepseek41/pack.hpp"
+#include "models/deepseek41/places.hpp"
 #include "models/deepseek41/prompt_host.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
 
@@ -103,6 +105,9 @@ public:
     /// 2-bit proxy and shared scratch for kernels::q6k_vhead (live on card_device(head_card())); null when absent.
     void* vhead_proxy() const { return vhead_proxy_; }
     void* vhead_ws() const { return vhead_ws_; }
+    /// The adapters served beside the weights; null: none.
+    const adapter::Bank* adapters() const { return pack_.geo.adapter_rank > 0 ? &bank_ : nullptr; }
+    adapter::Places places() const { return adapter_places(pack_.geo, pack_.engram.layers, pack_.engram.hash.n_cols() * 256); }
     /// One token-embedding row, dequantised into `out` (n_embd floats).
     bool embedding_row(int32_t token, float* out, std::string& err) const;
     /// Asks the OS file cache for the whole token embedding: a window reads a row per token, the drafter's anchor
@@ -211,6 +216,7 @@ public:
     VisionBlas& vision_blas() const { return vision_blas_; }
 
 private:
+    friend struct Synthetic;   // adapter_parity.cpp: one layer without a pack
     uint64_t copy_kv_reserve(int card, uint64_t caches) const;
     // ---- gpu-mode split: the layer split's hooks (model/split_hooks.hpp)
     model::SplitSpec split_spec(const model::GpuCards& c) const override;
@@ -225,6 +231,7 @@ private:
     Pack pack_;
     model::ModelDesc desc_;
     std::map<std::string, DevTensor> dev_;
+    adapter::Bank bank_;
     void* vhead_proxy_ = nullptr;             ///< 2-bit proxy of Q6_K output.weight on card_device(head_card())
     void* vhead_ws_ = nullptr;                ///< shared 256 KiB scratch for kernels::q6k_vhead on head_card()
     std::string diag_dump_, path_;
