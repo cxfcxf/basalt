@@ -279,6 +279,7 @@ private:
     int64_t saved_lookups_ = 0;
     // session_prompt.cpp
     bool make_prefill_fit(int tokens, std::string& err);
+    int wide_rows(int64_t pos, int n, int plan_tokens);
     uint64_t prefill_lend_bytes(int tokens) const;
     void lend_tiers(uint64_t need_bytes = 0);
     bool ensure_positions(int64_t positions, std::string& err);
