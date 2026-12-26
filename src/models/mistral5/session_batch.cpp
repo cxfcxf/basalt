@@ -91,21 +91,23 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
 // MTP block's.
 void Session::stage_row_kv(int slot, bool mtp) {
     BatchScratch& b = m_.batch();
-    const int layers = g_.sdsa_layers(), L = 2 * layers + 1;
-    uint8_t** h = b.row_kv_h + (size_t) slot * L * kBatchCap;
+    const int layers = g_.sdsa_layers(), L = layers + 1;
+    KvRows* h = b.row_kv_h + (size_t) slot * L * kBatchCap;
+    uint8_t** idx = b.row_idx_h + (size_t) slot * layers * kBatchCap;
     for (const Seg& sg : segs_)
         for (int r = sg.row0; r < sg.row0 + sg.rows; ++r) {
-            if (mtp) h[(size_t) (L - 1) * kBatchCap + r] = sg.s->mtp_cache_.kv;
+            if (mtp) h[(size_t) (L - 1) * kBatchCap + r] = sg.s->mtp_cache_.rows();
             else
                 for (int l = 0; l < layers; ++l) {
                     const SdsaCache& c = sg.s->caches_[(size_t) l];
-                    h[(size_t) (2 * l) * kBatchCap + r] = c.kv;
-                    h[(size_t) (2 * l + 1) * kBatchCap + r] = c.idx;
+                    h[(size_t) l * kBatchCap + r] = c.rows();
+                    idx[(size_t) l * kBatchCap + r] = c.idx;
                 }
         }
     const size_t first = mtp ? (size_t) (L - 1) * kBatchCap : 0, n = mtp ? kBatchCap : (size_t) (L - 1) * kBatchCap;
-    cudaMemcpyAsync(b.row_kv + first, h + first, n * sizeof(void*), cudaMemcpyHostToDevice, stream_);
+    cudaMemcpyAsync(b.row_kv + first, h + first, n * sizeof(KvRows), cudaMemcpyHostToDevice, stream_);
     if (mtp) return;
+    cudaMemcpyAsync(b.row_idx, idx, (size_t) layers * kBatchCap * sizeof(void*), cudaMemcpyHostToDevice, stream_);
     GdpSeg* gs = b.gseg_h + (size_t) slot * basalt::kernels::kWindowSegsMax;
     uint8_t* seg_of = b.seg_of_h + (size_t) slot * kBatchCap;
     float** tap_row = b.tap_row_h + (size_t) slot * kBatchCap;

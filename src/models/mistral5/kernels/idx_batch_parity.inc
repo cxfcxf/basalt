@@ -17,7 +17,7 @@ void test_idx_batch() {
             std::memcpy(v + kIdxDim, &scale, sizeof(scale));
         }
         cache[i].idx = dev(keys[i]);
-        cache[i].idx_cs = S;
+        cache[i].index_cs = S;
     }
     std::vector<float> q(R * H * kIdxDim), w(R * H);
     for (int j = 0; j < R * H; ++j) {

@@ -432,18 +432,26 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     slots_ = sz.slots;
     batch_rows_ = sz.batch_rows;
     verify_rows_ = sz.verify_rows;
-    // Let the pool grow across all slots when VMM backs pages lazily (non-TP2), while keeping
+    if (req.kv_resident < 0) return fail("--kv-resident must be >= 0");
+    resident_ = sz.resident;
+    gather_bytes_ = sz.gather;
+    if (resident_ < want) {
+        const uint64_t kv_bytes = g.sdsa_layers() * kv_row_bytes(kv_) + (mtp_ ? kv_row_bytes(KvFmt::Bf16) : 0);
+        basalt::log::info("basalt mistral5", "KV streaming: first %lld positions on card, %.2f MiB per mapped page",
+                          (long long) resident_, (double) (kv_bytes * kKvPage) / 1048576.0);
+    }
+    // Without streamed rows, let the pool grow across all slots when VMM backs pages lazily (non-TP2), while keeping
     // size_start()'s startup reservation and memory_plan's single-context projection unchanged.
-    const bool grow_pool = req.gpus.mode != program::GpuMode::Tensor && slots_ > 1 && vmm_lazy_ok(req);
+    const bool grow_pool = req.gpus.mode != program::GpuMode::Tensor && slots_ > 1 && resident_ >= want && vmm_lazy_ok(req);
     const uint64_t pool_budget =
-        sz.pool + (grow_pool ? (uint64_t) (slots_ - 1) * sz.kv_per_token * (uint64_t) want : 0);
+        sz.pool + (grow_pool ? (uint64_t) (slots_ - 1) * sz.per_token * (uint64_t) want : 0);
     kv_pool_[0].pool.set_budget(pool_budget);
     const uint64_t need = sz.need, cells = sz.cells;
     reserve_mib_ = reserve.mib;
     basalt::log::info("basalt mistral5", "%d slot%s: KV pool %.0f MiB (cells %.0f, a slot's state %.0f), shared scratch %.0f MiB",
                       slots_, slots_ > 1 ? "s" : "", (double) kv_pool_[0].pool.budget() / 1048576.0, (double) cells / 1048576.0,
                       (double) slot_bytes(g, mtp_, verify_rows_) / 1048576.0,
-                      (double) batch_bytes(g, batch_rows_, verify_rows_, want) / 1048576.0);
+                      (double) (batch_bytes(g, batch_rows_, verify_rows_, want) + sz.gather) / 1048576.0);
     const uint64_t reserved = (uint64_t) reserve.mib * kMiB;
     if (need + reserved > free_b)
         return {model::Status::Error, core::refuse_settings(models::context_room_refusal(want, need + reserved, reserved, free_b))};
@@ -564,6 +572,11 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     const core::ExpertTier::Reserve res = tier_reserve(sizing);
     const uint64_t keep = platform::ram_reserve();
     if (platform::HostMemory hm; platform::host_available_memory(hm)) tier_ram_room_ = core::ram_tier_room(hm, keep, true, core::plan_reserve(keep) - keep);
+    tier_ram_room_ -= std::min(tier_ram_room_, sizing.host_tail);
+    // Tail pages grow after load. Leave their RAM free when placing experts.
+    reads.planned_ram_bytes += sizing.host_tail;
+    if (sizing.host_tail)
+        basalt::log::info("basalt mistral5", "mapped KV budget %.0f MiB across %d slots", (double) sizing.host_tail / kMiB, slots_);
     if (!tier_->open(res, tier_rows_, reads, err)) return false;
     stage_experts_ = g.n_expert;
     return true;

@@ -14,6 +14,7 @@
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/kernels/sampler_compact.hpp"
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/kv_stage.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/residency.hpp"
 
@@ -55,9 +56,9 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
     }
     const float head_scale = 1.0f / (std::sqrt((float) g_.idx_dim) * std::sqrt((float) g_.idx_heads));
     if (!segs_.empty() && state >= 0) {
-        auto* table = m_.batch().row_kv + (size_t) (2 * state) * kBatchCap;
+        const size_t first = (size_t) state * kBatchCap;
         sdsa_store_batch(w.proj + k_off, ld, w.iq, w.kw, kwr, s.k_norm, s.k_norm_b, g_.idx_eps, pos, rows, H,
-                         head_scale, c, table, table + kBatchCap, w.qf, w.qw, stream_);
+                         head_scale, c, m_.batch().row_kv + first, m_.batch().row_idx + first, w.qf, w.qw, stream_);
         return;
     }
     const auto keys_of_rows = [&](const SdsaCache& sc, int r0, int n) {
@@ -83,7 +84,7 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     const bool use_q8 = !w.prompt_rows(rows);
     const size_t q8_row_bytes = (size_t) g_.n_head * (size_t) (g_.head_dim / 32) * 36;
     const bool rows_f32 = !use_q8 || touched(w, At::Out);   // an adapter's step reads the attention's rows, not their codes
-    const auto window_attend = [&](int r0, int n, const SdsaCache& sc, int64_t kb, const uint8_t* const* row_kv) {
+    const auto window_attend = [&](int r0, int n, const SdsaCache& sc, int64_t kb, const KvRows* row_kv) {
         const float* q = w.proj + (size_t) r0 * ld;
         if (rows_f32)
             sdsa_attend(q, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc, kb, w.attn_scr, w.att + (size_t) r0 * qd, stream_, row_kv);
@@ -92,7 +93,18 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                              static_cast<uint8_t*>(w.xq) + (size_t) r0 * q8_row_bytes, stream_, row_kv);
     };
     float* att = w.att;
-    const auto attend = [&](const SdsaCache& sc, int row0, int nrows, int64_t kb) {
+    const auto attend = [&](SdsaCache sc, int row0, int nrows, int64_t kb) {
+        // Each chunk of a block-by-block prompt sees only its own past, including its stores on this stream.
+        const int64_t tail = w.prompt_end - sc.resident;
+        if (!use_q8 && state >= 0 && sc.pages && w.kv_stage && tail > 0 && tail <= (int64_t) nrows * g_.top_k) {
+            // Chunks in a pass visit the same layer in position order. Keep the part already staged.
+            const int64_t first = w.kv_stage_layer == state ? w.kv_stage_end : 0;
+            stage_kv_rows(w.kv_stage, mapped_dev_, layer_offset(state), kv_row_bytes(sc.fmt), first, tail, stream_);
+            w.kv_stage_layer = state;
+            w.kv_stage_end = tail;
+            sc.staged = w.kv_stage;
+        }
+        if (use_q8 && sc.pages && kb > sc.resident) sc.gathered = m_.batch().gathered;
         uint32_t* k_panels = nullptr;
         uint32_t* k_panels_hi = nullptr;
         int64_t k_split = 0;
@@ -247,7 +259,7 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     } else {
         const BatchScratch& b = m_.batch();
         const int layer = state == kMtpState ? g_.sdsa_layers() : state;
-        auto* table = b.row_kv + (size_t) (2 * layer) * kBatchCap;
+        const size_t first = (size_t) layer * kBatchCap;
         if (state == kMtpState) {
             // The drafter stages only KV. Its graph key includes the individual index caches and buckets.
             IdxSeg index[kBatchCap];
@@ -255,11 +267,13 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
             for (const Seg& sg : segs_) index[count++] = {&sg.s->mtp_cache_, sg.row0, sg.rows, sg.keys};
             idx_select_segs(w.qf, w.qw, pos, index, count, H, g_.top_k, w.scores, w.score_cap, w.sel, w.top_scr, stream_);
         } else if (keys > g_.top_k) {
-            idx_select_batch(w.qf, w.qw, pos, rows, b.gseg, (int) segs_.size(), table + kBatchCap, idx_stride(c),
+            idx_select_batch(w.qf, w.qw, pos, rows, b.gseg, (int) segs_.size(), b.row_idx + first, idx_stride(c),
                              H, g_.top_k, keys, w.scores, w.score_cap, w.sel, w.top_scr, stream_);
         }
         // Only the layout is common to all sessions. The row table supplies the cache itself.
-        window_attend(0, rows, {nullptr, nullptr, c.fmt, c.cs}, keys, table);
+        SdsaCache shared = c;
+        if (c.pages && keys > c.resident) shared.gathered = b.gathered;
+        window_attend(0, rows, shared, keys, b.row_kv + first);
     }
     mx8(w, s.out, rows_f32 ? att : nullptr, rows, out);
     adapt(w, {{At::Out, out}}, g_.n_embd, att, rows, w.ad_z);

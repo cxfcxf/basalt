@@ -96,6 +96,10 @@ public:
             basalt::log::error("basalt mistral5", "--mmap-experts is not supported with --gpu-mode tensor");
             return 2;
         }
+        if (o.kv_resident > 0 && o.gpu_mode == "tensor") {   // both cards hold the whole caches there
+            basalt::log::error("basalt mistral5", "--kv-resident %lld is not supported with --gpu-mode tensor", (long long) o.kv_resident);
+            return 2;
+        }
         // the MTP block drafts its depth of tokens after the anchor unless --spec caps it
         if (!o.spec_given) o.spec = 4;
         return std::nullopt;

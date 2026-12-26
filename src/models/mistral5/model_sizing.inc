@@ -47,22 +47,39 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     z.slots = std::max(1, req.sessions);
     z.batch_rows = z.slots > 1 ? std::max(kRows, model::batch_window_rows(z.slots, drafts + 1, kBatchCap)) : 0;
     z.verify_rows = verify_window_rows(req, drafts);
-    z.cells = cell_bytes(g, kv, mtp) * (uint64_t) context + (uint64_t) z.slots * (4ull << 20);
+    // Each streamed slot can grow to a full context. At startup only the first slot's cells
+    // need backing. The other slots reclaim expert copies as their conversations grow.
+    z.resident = req.kv_resident > 0 ? std::min(req.kv_resident, context) : context;
+    const uint64_t kv_bytes = g.sdsa_layers() * kv_row_bytes(kv) + (mtp ? kv_row_bytes(KvFmt::Bf16) : 0);
+    const int64_t tail = context - z.resident;
+    const uint64_t padding = (uint64_t) z.slots * (4ull << 20);
+    const uint64_t cell = cell_bytes(g, kv, mtp);
+    const uint64_t one = cell * context - kv_bytes * tail;
+    z.cells = one * (tail ? z.slots : 1) + padding;
+    z.per_token = tail ? cell - kv_bytes : cell;
+    if (tail) {
+        const uint64_t pages = (tail + kKvPage - 1) / kKvPage;
+        z.host_tail = z.slots * pages * kKvPage * kv_bytes;
+        z.stage = tail * kv_row_bytes(kv);
+        const int rows = z.batch_rows ? z.batch_rows : z.verify_rows;
+        z.gather = (uint64_t) rows * g.top_k * kv_row_bytes(mtp ? KvFmt::Bf16 : kv);
+    }
     // Admission and the pool still count the whole context. Automatic copies can use the unbacked
     // tail past the default context; Session::ensure returns segments as the cells map. A peer
     // primary with roomy RAM homes is copies-only (0 main-card homes; plan_homes homes places on
     // the main card only when RAM falls short, and those placements keep the tier's lend guards),
     // so the same lendable tail applies there; the temporary decode copies gated by
     // automatic_copies stay single-card only. The VMM probe runs last, inside the slot/context
-    // guards, so ineligible starts never touch the device.
+    // guards, so ineligible starts never touch the device. Only a fully resident cache lends its tail.
     // Each slot keeps its own default context.
     const bool peer_auto = req.gpus.mode == program::GpuMode::Peer && automatic_placement(req);
     const int64_t kept = kDefaultContext * z.slots;
-    if (context > kept && ((z.slots == 1 && automatic_copies(req)) || (peer_auto && vmm_lazy_ok(req))))
+    if (z.resident == context && context > kept && ((z.slots == 1 && automatic_copies(req)) || (peer_auto && vmm_lazy_ok(req))))
         z.lendable = cell_bytes(g, kv, mtp) * (uint64_t) (context - kept);
     const uint64_t state = slot_bytes(g, mtp, z.verify_rows);
     z.pool = z.cells + (uint64_t) z.slots * state;
-    z.need = z.cells + core::policy::slot_state_room(state, z.slots, req.diag_tier_frozen) + batch_bytes(g, z.batch_rows, z.verify_rows, context) + kModuleRoom;
+    z.need = one + padding + core::policy::slot_state_room(state, z.slots, req.diag_tier_frozen) +
+             batch_bytes(g, z.batch_rows, z.verify_rows, context) + z.gather + kModuleRoom;
     uint64_t one_each = 0;
     for (const ExpertLayer& el : layers) {
         const uint64_t aligned = (el.blob_bytes + 255) / 256 * 256;
@@ -72,7 +89,7 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     // One text session budgets the full KV beside homes. The image encoder can borrow copies, never fixed homes.
     if (req.vision || z.slots > 1 || req.gpus.cards.size() > 1 ||
         core::policy::staging_possible(free_b, one_each, 2 * z.slot, g.n_expert))
-        z.prompt_room = PromptPath::reserve_bytes(g, context);
+        z.prompt_room = PromptPath::reserve_bytes(g, context) + z.stage;
     z.fill_prompt_room = req.gpus.cards.size() <= 1;
     return z;
 }

@@ -1,7 +1,8 @@
 // src/models/mistral5/session_state.cpp - a Mistral 5 session's memory from the model's KV pool (continuous.md): its cells
-// (every cache's of a position side by side in one range) backed as the conversation grows, its state (one fixed region)
+// (one range, or separate index and prefix ranges) backed as the conversation grows, its state (one fixed region)
 // with its first position; and the conversation's running state and cells for checkpoints and swap preemption.
 #include "models/mistral5/decode_copies_state.hpp"
+#include "models/mistral5/cell_image.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/idle_kv_recycle.hpp"
 #include "models/mistral5/kv_ensure.hpp"
@@ -22,12 +23,54 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 
 namespace basalt::models::mistral5 {
 
-namespace {
-constexpr int kCellFormat = 0x4d35;   // a conversation image of this model's cells: the range's bytes as they lie
+size_t Session::pages_for(int64_t positions) const {
+    const int64_t tail = positions - m_.resident();
+    return tail > 0 ? (size_t) ((tail + kKvPage - 1) / kKvPage) : 0;
+}
+
+// One allocation per page across all layers. The optional BF16 draft layer comes last.
+size_t Session::layer_offset(int layer) const {
+    return (size_t) layer * kKvPage * kv_row_bytes(m_.kv_fmt());
+}
+
+bool Session::grow_tail(int64_t positions, bool& no_ram, std::string& err) {
+    no_ram = false;
+    const size_t layers = caches_.size() + (mtp_cache_.pages ? 1 : 0);
+    while (mapped_.size() < pages_for(positions)) {
+        uint8_t *page = nullptr, *dev = nullptr;
+        cudaError_t e = cudaHostAlloc((void**) &page, page_bytes_, cudaHostAllocMapped);
+        no_ram = e == cudaErrorMemoryAllocation;
+        if (e == cudaSuccess) {
+            mapped_.push_back(page);
+            std::memset(page, 0, page_bytes_);
+            e = cudaHostGetDevicePointer((void**) &dev, page, 0);
+            mapped_dev_.push_back(dev);
+        }
+        for (size_t i = 0; e == cudaSuccess && i < layers; ++i) {
+            auto& c = i == caches_.size() ? mtp_cache_ : caches_[i];
+            uint8_t* p = dev + layer_offset((int) i);
+            e = core::device_copy(c.pages + mapped_.size() - 1, &p, sizeof p, cudaMemcpyHostToDevice);
+        }
+        if (e != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = std::string(no_ram ? "no page-locked RAM for a KV page: " : "cannot map a KV page: ") + cudaGetErrorString(e);
+            return false;
+        }
+    }
+    return true;
+}
+
+void Session::trim_tail(int64_t positions) {
+    while (mapped_.size() > pages_for(positions)) {
+        cudaFreeHost(mapped_.back());
+        mapped_.pop_back();
+        mapped_dev_.pop_back();
+    }
 }
 
 bool Session::ensure(int64_t positions, bool& refused, std::string& err, bool* host_pressure) {
@@ -46,22 +89,18 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err, bool* h
             if (armed && s.backed_ == 0 && s.pk_.backed() > 0) s.pk_.trim(0, s.m_.kv_pool());
         }
     } idle_guard{*this, m_.claim_idle_kv(this)};
-    if (m_.kv_host_vmm()) {
-        const auto host_fits = [&] {
-            const uint64_t need = pk_.host_growth(positions);
-            if (need == 0) return true;
-            bool known = false;
-            const uint64_t avail = platform::ram_budget(&known, true);
-            return !known || need <= avail;
-        };
-        if (!host_fits()) {
-            m_.reclaim_idle_kv(this, UINT64_MAX, 0, 0, false);
-            if (!host_fits()) {
-                refused = true;
-                if (host_pressure) *host_pressure = true;
-                err = "--kv-resident host: not enough pinned RAM to back " + std::to_string(positions) + " positions";
-                return false;
-            }
+    // The streamed rows' RAM first: no expert has to leave the card for a growth the host cannot hold. Refused with
+    // `host_pressure`, the server frees retained conversations and asks again.
+    if (page_bytes_ && pages_for(positions) > mapped_.size()) {
+        const uint64_t need = (uint64_t) (pages_for(positions) - mapped_.size()) * page_bytes_;
+        bool known = false;
+        const uint64_t avail = platform::ram_budget(&known, true);
+        if (known && need > avail) {
+            refused = true;
+            if (host_pressure) *host_pressure = true;
+            err = "--kv-resident: not enough page-locked RAM for " + std::to_string(positions) + " positions (" +
+                  std::to_string(need >> 20) + " MiB needed, " + std::to_string(avail >> 20) + " MiB available)";
+            return false;
         }
     }
     core::SharedKvPool& pool = m_.kv_pool();
@@ -103,15 +142,6 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err, bool* h
             if (st.needs_restore() && !prompt_->restore_tier(stream_, err)) return false;
             refused = pool_short;
             err = "the caches cannot grow to " + std::to_string(positions) + " positions: " + e;
-            return false;
-        }
-        // Host RAM exhaustion cannot be relieved by shrinking/lending VRAM experts or swapping slots to RAM.
-        if (m_.kv_host_vmm() && pk_.host_out_of_memory()) {
-            if (m_.reclaim_idle_kv(this, UINT64_MAX, 0, 0, false)) continue;
-            if (st.needs_restore() && !prompt_->restore_tier(stream_, err)) return false;
-            refused = true;
-            if (host_pressure) *host_pressure = true;
-            err = "the caches cannot grow to " + std::to_string(positions) + " positions (host RAM full): " + e;
             return false;
         }
         // Reclaim empty idle-kept slot state first, then return optional decode copies before disturbing the tier.
@@ -158,6 +188,16 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err, bool* h
         }
         tier->settle();   // the slots given up are unmapped once their experts' copies landed
         if (!m_.experts()->prompt_begin(stream_, err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
+    }
+    bool no_ram = false;
+    if (page_bytes_ && !grow_tail(positions, no_ram, err)) {
+        cudaStreamSynchronize(stream_);
+        trim_tail(backed_);
+        pk_.trim(backed_, pool);
+        if (st.needs_restore() && !prompt_->restore_tier(stream_, err)) return false;
+        refused = no_ram;
+        if (host_pressure) *host_pressure = no_ram;
+        return false;
     }
     backed_ = positions;
     idle_guard.armed = false;
@@ -302,6 +342,7 @@ void Session::kv_trim(int64_t positions) {
             // Keep fixed state and the first cell granule mapped for immediate slot reuse;
             // excess cell granules return now, and reclaim_idle_kv() releases the rest on pressure.
             pk_.trim(1, m_.kv_pool());
+            trim_tail(0);   // the streamed rows' RAM pages are not part of what an idle slot keeps
             backed_ = 0;
             idle_kept_ = pk_.backed() > 0;
             stale_ = false;
@@ -314,6 +355,7 @@ void Session::kv_trim(int64_t positions) {
         idle_kept_ = false;
     }
     pk_.trim(positions, m_.kv_pool());
+    trim_tail(positions);
     backed_ = positions;
     if (positions == 0) stale_ = false;   // the conversation left the card: the next starts at 0 or is restored
     if (pk_.backing() < had && m_.experts()) m_.experts()->rearm_copies();
@@ -414,6 +456,7 @@ std::string Session::kv_pool_line() const {
     const core::KvPool& p = m_.kv_pool().pool;
     std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB", (double) p.free() / 1048576.0,
                   (double) p.budget() / 1048576.0, (double) pk_.backing() / 1048576.0);
+    if (page_bytes_) return std::string(line) + ", mapped KV " + std::to_string(mapped_.size() * page_bytes_ / 1048576) + " MiB";
     return line;
 }
 
@@ -514,6 +557,8 @@ model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
     return {};
 }
 
+CellImage Session::cell_image() const { return {cells_, cs_, caches_, mtp_cache_, mapped_}; }
+
 // An FP8 row and an int8 row have the same bytes: nothing in a conversation's file tells which its cells hold. A file
 // without words is from before there were any, and may be of either format.
 bool Session::disk_identity_extra(std::string& out) const {
@@ -526,10 +571,13 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
 }
 
 std::vector<size_t> Session::park_prefault_sizes(int64_t positions) const {
-    // The prompt may not have backed these positions yet. Its cells form one contiguous range.
+    // The prompt may not have backed these positions yet. Match save_park_cells()'s buffers.
     std::vector<size_t> sizes;
-    if (positions > 0 && positions <= m_.context())
-        core::ConversationBuffer::append_prefault_sizes(sizes, cells_bytes(positions));
+    if (positions > 0 && positions <= m_.context()) {
+        const auto image = cell_image();
+        for (size_t i = 0; i < image.count(); ++i)
+            core::ConversationBuffer::append_prefault_sizes(sizes, (size_t) positions * (size_t) image.row_bytes(i));
+    }
     return sizes;
 }
 
@@ -537,26 +585,17 @@ model::Result Session::save_park_cells(std::vector<core::ConversationKv>& kv, in
                                        core::ConversationSegmentPool* pool) {
     if (positions < 0 || positions > backed_) return {model::Status::Error, "mistral5: positions that were never run"};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
-    kv.clear();
-    core::ConversationKv k;
-    k.format = kCellFormat;
-    k.page_size = 1;
-    k.cells = positions;
-    k.head_dim = cs_;
-    k.k.resize_for_overwrite(cells_bytes(positions), pool);
-    if (!k.k.visit(0, k.k.size(), [&](uint8_t* p, size_t n, size_t at) {
-            core::map_copy_target(p, n);
-            return core::device_copy(p, cells_ + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
-        }))
+    const auto image = cell_image();
+    image.allocate(kv, positions, pool);
+    if (!image.transfer(kv, positions))
         return {model::Status::Error, "mistral5: reading the cells back failed"};
-    kv.push_back(std::move(k));
     return {};
 }
 
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "mistral5: positions past the context"};
-    if (kv.size() != 1 || kv[0].format != kCellFormat || kv[0].cells != positions || kv[0].head_dim != cs_ ||
-        kv[0].k.size() < (size_t) positions * (size_t) cs_)
+    const auto image = cell_image();
+    if (!image.matches(kv, positions))
         return {model::Status::Error, "mistral5: a parked conversation has other cells"};
     if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
@@ -567,7 +606,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     }
     cells_valid_ = 0;
     // a tensor pair keeps the same cells on both cards
-    if (!kv[0].k.visit(0, (size_t) positions * (size_t) cs_, [&](const uint8_t* p, size_t n, size_t at) {
+    if (m_.tp2() && !kv[0].k.visit(0, (size_t) positions * (size_t) cs_, [&](const uint8_t* p, size_t n, size_t at) {
             if (core::device_copy(cells_ + at, p, n, cudaMemcpyHostToDevice) != cudaSuccess) return false;
             if (!m_.tp2()) return true;
             bool ok1 = false;
@@ -575,12 +614,14 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
             return ok1;
         }))
         return {model::Status::Error, "mistral5: writing the cells back failed"};
+    if (!m_.tp2() && !image.transfer(kv, positions))
+        return {model::Status::Error, "mistral5: writing the cells back failed"};
     cells_valid_ = positions;
     return {};
 }
 
 bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
-    if (m_.tp2()) return false;
+    if (m_.tp2() || m_.tail_bytes()) return false;   // streamed K/V has its rows outside the cells: the host image copies it
     const auto* src = dynamic_cast<const Session*>(&from);
     if (!src || src == this || &src->m_ != &m_ || positions < 0 || positions > m_.context() ||
         src->stale_ || positions > src->cells_valid_ || positions > src->backed_ ||
