@@ -311,7 +311,7 @@ bool KernelOps::attention_batch(int il, int64_t pos0, int n_tokens, const int32_
     return batch_->run(il, pos0, n_tokens, x, out, stream, err);
 }
 
-bool KernelOps::open_batch(int max_tokens, std::string& err) {
+bool KernelOps::open_batch(int max_tokens, std::string& err, void* scratch) {
     core::OnDevice here(dev_);   // the batch attention's workspaces live on this card
     batch_.reset();
     AttnCaches c;
@@ -325,7 +325,7 @@ bool KernelOps::open_batch(int max_tokens, std::string& err) {
     c.freq[1] = freq_[1];
     c.rope = rope_;
     c.adapter = &adapter_;
-    batch_ = make_attn_batch(m_, c, max_tokens, ctx_, err);
+    batch_ = make_attn_batch(m_, c, max_tokens, ctx_, err, scratch);
     return batch_ != nullptr;
 }
 
@@ -580,8 +580,8 @@ core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
     // the caches of one full-context conversation grow into the reserve beside the copies (the slots' caches beside it
     // come from the KV pool as they grow, the tier giving its copies way); a prompt borrows the copies; a card of a
     // split counts only its own layers' caches, and the image encoder opens with the first card's tier alone
-    r.copies = caches + mod_room;
-    r.caches = caches;
+    r.caches = copy_kv_reserve(card, caches);
+    r.copies = r.caches + mod_room;
     // beside the homes a prompt keeps the full context's caches and a kHomeChunk chunk, and a shorter prompt (whose
     // caches are small) the largest chunk the context allows
     const uint64_t prompt_room = std::max(caches + prefillp::workspace_bytes(d, prefillp::kHomeChunk),

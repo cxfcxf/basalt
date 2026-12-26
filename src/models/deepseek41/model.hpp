@@ -217,6 +217,7 @@ public:
 
 private:
     friend struct Synthetic;   // adapter_parity.cpp: one layer without a pack
+    uint64_t copy_kv_reserve(int card, uint64_t caches) const;
     // ---- gpu-mode split: the layer split's hooks (model/split_hooks.hpp)
     model::SplitSpec split_spec(const model::GpuCards& c) const override;
     bool split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) override;

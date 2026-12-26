@@ -43,7 +43,9 @@ public:
 /// The workspaces of a batch of up to `max_tokens` tokens per call. They are a prompt's workspaces: opened and
 /// released with the others, and counted with them (attn_batch_fixed_bytes + attn_batch_token_bytes per token).
 std::unique_ptr<AttnBatch> make_attn_batch(const DsModel& model, const AttnCaches& caches, int max_tokens, int max_positions,
-                                           std::string& err);
+                                           std::string& err, void* scratch = nullptr);
+/// Bytes borrowed from the layer stream until the attention output is complete.
+uint64_t attn_batch_scratch_bytes(CacheFormat format);
 uint64_t attn_batch_fixed_bytes(CacheFormat format, int adapter_rank);
 uint64_t attn_batch_token_bytes();
 

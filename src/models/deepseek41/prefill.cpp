@@ -130,7 +130,15 @@ public:
             cd.ffn = make_prefill_ffn(m_, *op_[c], cap_, err, nc_ > 1 ? c : 0);
             if (!cd.ffn) return false;
             if (!op_[c]->expert_tier(err)) return false;   // the FFN has it open by now
-            cd.batch_open = op_[c]->open_batch(cap_, err);
+            // On this stream attention consumes x before routing, which finishes before FFN replaces x.
+            float* rows = cd.ffn->shared_rows();
+            void* scratch = nullptr;
+            if (rows) {
+                cd.x = rows;
+                cd.kv_dev = rows + C * (size_t) g_.n_used * n;
+                if (prefillp::shared_attn_bytes(m_.prompt_dims(), cap_)) scratch = rows + C * 4 * n;
+            }
+            cd.batch_open = op_[c]->open_batch(cap_, err, scratch);
             if (!cd.batch_open) return false;
             auto buf = [&](auto*& p, size_t count) {
                 void* v = nullptr;
@@ -144,7 +152,7 @@ public:
             // - attn dies at attention hc_post before moe is written by routed FFN.
             // - cur holds only the first attention input, consumed before the shared FFN writes sh.
             // - normed dies after shared+routed FFN read it, before sum = moe + sh is written (add keeps 3 disjoint pointers).
-            bool ok = buf(cd.x, C * 4 * n) && buf(cd.kv_dev, C * 5 * n) && buf(cd.cur, C * n) && buf(cd.normed, C * n) &&
+            bool ok = (rows || (buf(cd.x, C * 4 * n) && buf(cd.kv_dev, C * 5 * n))) && buf(cd.cur, C * n) && buf(cd.normed, C * n) &&
                       buf(cd.coef_a, C * kHcCoef) && buf(cd.coef_f[0], C * kHcCoef) && buf(cd.coef_f[1], C * kHcCoef) &&
                       buf(cd.hc_ws, hc_mixes_workspace_floats(cap_)) && buf(cd.rlogits, C * (size_t) g_.n_expert) &&
                       buf(cd.rw, C * 8) && buf(cd.ids, C * 8) &&
