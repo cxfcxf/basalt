@@ -105,6 +105,8 @@ public:
         /// Of `copies` and `homes`, the caches of one whole-context conversation, which grow into that room: what a KV floor
         /// held before the tier stands for (0: the reserves are workspaces alone and the caches grow into the tier's slots).
         uint64_t caches = 0;
+        /// `copies` already holds the mapping of the pinned RAM tier (copies that can be lent back when a card runs short).
+        bool copies_hold_map = false;
     };
     /// The free device memory open() needs on the main card for its least placement: a copy for each of a token's routed
     /// experts in every layer beside `reserve.copies` and the VRAM reserve (more room never opens fewer). What a KV floor held

@@ -330,6 +330,15 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int64_t rows_after,
     // reads it without lending the VRAM expert tier
     int plan_t = beside ? prefillp::kShortChunk : tokens;   // the token count the standing plan was made for
     prefillp::Fit fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
+    if (!beside && d.elastic_prefill) {
+        for (int c : {prefillp::kGridChunk, prefillp::kGridChunk / 2}) {
+            if (c <= fit.chunk || c / 2 >= plan_t) continue;
+            if (prefillp::chunk_bytes(d, c, plan_t) + prefillp::prompt_margin(d, c, free_b, floor_b, plan_t) <= free_b) {
+                fit.chunk = c;
+                break;
+            }
+        }
+    }
     // If the budget changed, let the caller retry without the retained slots before narrowing a chunk.
     const auto* direct = !beside && !split_ ? ops_->expert_tier(te) : nullptr;
     const bool retained = direct && direct->keeping_for_prompt();
@@ -354,13 +363,16 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int64_t rows_after,
         const bool windows = widen && cap == prefillp::kMaxChunk;
         prefill_ = split_ ? make_prefill(m_, ops_a, sts, cap, e)
                           : make_prefill(m_, *op_[0], stream_on(0), cap, e, windows);
+        const uint64_t keep = beside || windows ? margin : prefillp::prompt_margin(d, cap, free_b, floor_b, plan_t);
         const uint64_t after = windows ? margin :
-            prefillp::chunk_bytes(d, cap, plan_t) - prefillp::workspace_bytes(d, cap) + margin;
+            prefillp::chunk_bytes(d, cap, plan_t) - prefillp::workspace_bytes(d, cap) + keep;
+        uint64_t left = free_b;
         bool fits = prefill_ != nullptr;
         for (int c = 0; fits && c < nc_; ++c) {
             uint64_t f = 0;
             std::string w;
             fits = core::device_memory(m_.card_device(c), f, total_b, w) && f >= after;
+            left = std::min(left, f);
         }
         if (fits) {
             cudaGetLastError();   // a larger size that did not fit left its error behind
@@ -405,6 +417,12 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int64_t rows_after,
                     }
                 }
             }
+            if (d.elastic_prefill && !beside)
+                basalt::log::info("basalt deepseek41", "elastic prefill: chunk %d, %lld rows, %llu MiB shared attention, "
+                                  "%llu to %llu MiB free (reserve %llu MiB)", cap, (long long) prefillp::launch_rows(d, cap),
+                                  (unsigned long long) (prefillp::shared_attn_bytes(d, cap) >> 20),
+                                  (unsigned long long) (free_b >> 20), (unsigned long long) (left >> 20),
+                                  (unsigned long long) (keep >> 20));
             if (short_prompt_) {
                 m_.shared_prefill() = prefill_;
                 holder = this;
@@ -451,8 +469,18 @@ void Session::lend_tiers(uint64_t need_bytes) {
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         if (core::ExpertTier* t = op_[(size_t) c]->expert_tier(te)) {
-            if (need_bytes > 0 && t->partial_lend() && t->lend(need_bytes)) continue;
-            t->lend_all();
+            const bool trace = m_.tiers().elastic_prefill;
+            const int64_t before = trace ? t->slots() : 0;
+            size_t free_before = 0, free_after = 0, total = 0;
+            if (before) cudaMemGetInfo(&free_before, &total);
+            const bool partial = need_bytes > 0 && t->partial_lend() && t->lend(need_bytes);
+            if (!partial) t->lend_all();
+            if (before && before != t->slots()) {
+                cudaMemGetInfo(&free_after, &total);
+                basalt::log::info("basalt deepseek41", "elastic prefill: %s loan, %lld to %lld copies, %zu to %zu MiB free",
+                                  t->slots() ? "partial" : "full", (long long) before, (long long) t->slots(),
+                                  free_before >> 20, free_after >> 20);
+            }
         }
     }
 }

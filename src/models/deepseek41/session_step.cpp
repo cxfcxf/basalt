@@ -224,9 +224,37 @@ bool Session::enqueue_tail(int il, int64_t pos, void* st, int T) {
     return true;
 }
 
+// stage_token has mapped KV and finished any reclaim. Before publishing the
+// routing tables, give cold graphs room even if KV itself never had to borrow.
+// A pause after a failed graph ends early only when that made clearly more room than there was; else it runs its course.
+bool Session::prepare_graph_room(int T) {
+    const bool paused = graph_pause_ > 0;
+    if (paused ? graph_room_tried_ : head_graph(0, false, T) != nullptr) return true;
+    core::ExpertTier* tier = m_.shared_tier().tier.get();
+    if (!tier || !tier->partial_lend()) return true;
+    graph_room_tried_ = paused;
+    size_t free = 0, total = 0;
+    DS_CUDA(core::gpu_mem_info(&free, &total));
+    size_t after = free;
+    if (ctxp::needs_graph_room(free, tier->free_floor())) {
+        // No graph is being captured and no layer still depends on an expert slot.
+        DS_CUDA(cudaDeviceSynchronize());
+        const int64_t before = tier->slots();
+        // lend() asks for the total free bytes above the floor, not the deficit.
+        const bool lent = tier->lend(ctxp::kGraphRoom);
+        DS_CUDA(core::gpu_mem_info(&after, &total));
+        if (!lent || ctxp::needs_graph_room(after, tier->free_floor()))
+            basalt::log::warn("basalt deepseek41", "elastic expert cache: only %zu MiB free for width %d graphs", after >> 20, T);
+        else if (before != tier->slots())
+            basalt::log::info("basalt deepseek41", "elastic expert cache: width %d graphs, %zu to %zu MiB free, %lld to %lld copies",
+                              T, free >> 20, after >> 20, (long long) before, (long long) tier->slots());
+    }
+    if (paused && ctxp::graph_retry(after, tier->free_floor(), graph_failed_free_)) graph_pause_ = 0;
+    return true;
+}
+
 bool Session::run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T) {
-    const size_t set = (size_t) g_.n_layers * 2 * kMaxWindow, at = (lossy_ ? set : 0) + (adapter_ >= 0 ? 2 * set : 0);
-    return run_graph(head_g_[at + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)],
+    return run_graph(head_graph(il, with_prev_tail, T),
                      ctxp::graph_use_node_priority(true, T, m_.tiers().reproducible),
                      [&]() { return enqueue_head(il, pos, token, stream_, with_prev_tail, T); });
 }
@@ -332,6 +360,8 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         const std::vector<int32_t> rows((size_t) T, adapter_);
         for (int c = 0; c < nc_; ++c) op_[(size_t) c]->stage_adapters(rows, stream_on(c));
     }
+    if (m_.tiers().elastic_expert_cache && dump_dir_.empty() && op_[0]->graph_capable() && !prepare_graph_room(T))
+        return false;
     if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router, on each card's stream
     if (split_ && cs_[(size_t) head_].lossy) cs_[(size_t) head_].lossy->publish_held(cs_[(size_t) head_].stream);
     const bool graphs =

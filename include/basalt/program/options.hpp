@@ -150,6 +150,8 @@ struct CommonOptions {
     bool reproducible = false;
     std::string spec_oracle;
     int draft_experts = model::flag_default::draft_experts;   ///< --draft-experts N: the drafter's routed experts each stage keeps (0: all)
+    bool elastic_expert_cache = false;   ///< let KV growth borrow VRAM from expert copies
+    bool elastic_prefill = false;       ///< reuse prompt workspaces for larger chunks
     int drafter_device = model::flag_default::diag_drafter_gpu;   ///< --diag-drafter-gpu N: the CUDA device it runs on (-1: the main card)
     bool diag_teacher = false;         ///< --diag-teacher: --spec-oracle's tokens go on whatever the picks
     bool diag_tier_frozen = false;     ///< --diag-tier-frozen: the VRAM tier keeps what it holds

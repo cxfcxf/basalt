@@ -47,6 +47,12 @@ bool PrefillFfnImpl::init(std::string& err, bool peer_windows) {
     }
     const size_t K = (size_t) g_.n_used, n = (size_t) g_.n_embd;
     max_rows_ = prefillp::stage_rows(K, cap_, g_.n_expert);
+    const auto dims = m_.prompt_dims();
+    if (m_.tiers().elastic_prefill) {
+        compact_ = prefillp::compact(dims, cap_);
+        lends_ = prefillp::shared_attn_bytes(dims, cap_) > 0;
+        max_rows_ = prefillp::launch_rows(dims, cap_);
+    }
     const size_t E = (size_t) cap_ * K, R = (size_t) max_rows_, ff = (size_t) g_.n_ff_exp;
     const size_t bnd_cap = 2 * (size_t) g_.n_expert + 16;
     // the largest q8 buffer either product reads; xq_tok_ holds the chunk's quantized inputs once per layer.
@@ -65,7 +71,6 @@ bool PrefillFfnImpl::init(std::string& err, bool peer_windows) {
     gu_bytes_ = gu_bytes;
     ok = ok && dev(gu_, gu_bytes);
     if (!all_stq_ && m_.adapters() && m_.adapters()->experts()) ok = ok && dev(h_ad_, R * ff * 4);
-    const auto dims = m_.prompt_dims();
     peer_windows_ = peer_windows;
     if (peer_windows_ && E * n * sizeof(float) < dims.attn_scratch) {
         err = "deepseek41: expert workspace too small for attention";

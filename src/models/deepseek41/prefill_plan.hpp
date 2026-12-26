@@ -192,10 +192,11 @@ struct Dims {
     uint64_t expert_blob_bytes = 0;   // the largest expert
     uint64_t engram_row_bytes = 0;    // one token's raw Engram rows, staged for the card to expand
     uint64_t attn_fixed_bytes = 0, attn_token_bytes = 0;   // the batched attention's workspaces
+    bool elastic_prefill = false;
     uint64_t stq_dq_bytes = 0;        // double-buffered FP16 dequant weights + cuBLAS room for STQ/EXL3 packs (0 otherwise)
     bool native_experts = true;       // some layer's experts run the MMQ products; false: every layer's are STQ/EXL3
     bool peer_group = false;
-    uint64_t attn_scratch = 0;
+    uint64_t attn_scratch = 0;        // what the attention may borrow from the experts' rows
 };
 
 inline bool peer_windows(const Dims& d, int cap) {
@@ -225,18 +226,36 @@ inline int64_t stage_rows(int64_t n_used, int chunk, int64_t experts = 0) {
     return rows < least ? least : rows > kStageRows ? kStageRows : rows;
 }
 
+// The routed rows are idle until the experts run. Engram's projection and then the indexer
+// and the attention projections borrow them. The residual streams and the attention output
+// stay live across the experts and keep their own buffers.
+inline bool compact(const Dims& d, int chunk) {
+    return d.elastic_prefill && !d.stq_dq_bytes && d.n_used >= 4 && (chunk == kGridChunk || chunk == kGridChunk / 2);
+}
+inline uint64_t shared_attn_bytes(const Dims& d, int chunk) {
+    const uint64_t room = (uint64_t) chunk * (uint64_t) d.n_used * (uint64_t) d.n_embd * 4;
+    return compact(d, chunk) && room >= d.attn_scratch ? d.attn_scratch : 0;
+}
+inline int64_t launch_rows(const Dims& d, int chunk) {
+    // A single hot expert may receive every token. The launcher splits groups at the row limit.
+    if (compact(d, chunk)) return chunk == kGridChunk ? kGridChunk : 6 * kShortChunk;
+    return stage_rows(d.n_used, chunk, d.n_expert);
+}
+
 /// Device bytes that do not: the expert launch buffers and the staged blobs, the attention's sub-chunk buffers.
 inline uint64_t fixed_bytes(const Dims& d, int chunk) {
-    const uint64_t R = (uint64_t) stage_rows(d.n_used, chunk, d.n_expert);
+    const uint64_t R = (uint64_t) launch_rows(d, chunk);
     const uint64_t q8 = (uint64_t) d.n_embd * R * 36 / 32 + (uint64_t) d.n_ff_exp * R * 36 / 32;
     // An all-STQ/EXL3 pack stages one expert per ring slot, MMQ products kStageExperts.
     const uint64_t stage_exp = d.native_experts ? (uint64_t) kStageExperts : 1ull;
-    const int extra = engram_scratch_rows(chunk) - chunk;
+    const int extra = compact(d, chunk) ? 0 : engram_scratch_rows(chunk) - chunk;
     return (uint64_t) extra * d.n_embd * sizeof(float) + q8 + R * (uint64_t) d.n_ff_exp * 8 + 2 * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_fixed_bytes +
            d.stq_dq_bytes;
 }
 
-inline uint64_t workspace_bytes(const Dims& d, int chunk) { return fixed_bytes(d, chunk) + per_token_bytes(d) * (uint64_t) chunk; }
+inline uint64_t workspace_bytes(const Dims& d, int chunk) {
+    return fixed_bytes(d, chunk) + per_token_bytes(d) * (uint64_t) chunk - shared_attn_bytes(d, chunk);
+}
 
 /// Extra device bytes for dual-chunk layer-major prefill on layers 0..skip_layer()-1 (exact FP32 parity):
 /// second chunk's residual stream x1 (4n), shared-expert output sh1 (1n), HC/router scratch (3*hc_coef + 16 floats),
@@ -319,6 +338,19 @@ inline uint64_t runtime_chunk_bytes(const Dims& d, int cap, int tokens) {
     return workspace_bytes(d, cap) - d.attn_scratch;
 }
 
+/// Set aside the normal grid chunk unless it would cap a requested conversation.
+/// The prompt path already halves the chunk to fit. Keep its full margin even at
+/// the smallest chunk and increase the budget only as far as the conversation.
+inline uint64_t pool_budget(const Dims& d, uint64_t free, uint64_t reserve, uint64_t conversation) {
+    const auto room = [&](int chunk) {
+        const uint64_t keep = reserve + chunk_bytes(d, chunk, kGridChunk) + kMargin;
+        return free > keep ? free - keep : 0;
+    };
+    const uint64_t normal = room(kGridChunk);
+    if (normal >= conversation) return normal;
+    return std::min(conversation, room(kMinChunk));
+}
+
 /// The largest chunk a prompt of `tokens` can use (halving from `max_chunk`, never below `min_chunk`) that leaves `margin` free.
 inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int tokens, int max_chunk = kMaxChunk, int min_chunk = kMinChunk) {
     Fit f;
@@ -333,6 +365,18 @@ inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int t
               " MiB free, the prompt workspaces need " + std::to_string((chunk_bytes(d, min_chunk, tokens) + margin) >> 20) +
               " MiB at the smallest chunk (a smaller --max-context or a smaller expert tier leaves more)";
     return f;
+}
+
+// Only spend headroom to move up a grid step. Keep the tier's explicit floor and
+// check the selected reserve again against the real allocations in make_prefill_fit.
+inline uint64_t prompt_margin(const Dims& d, int chunk, uint64_t free, uint64_t floor, int tokens) {
+    if (compact(d, chunk)) {
+        const uint64_t need = chunk_bytes(d, chunk, tokens);
+        for (uint64_t margin : {kMargin, uint64_t(896) << 20})
+            if (free >= need + std::max(floor, margin)) return std::max(floor, margin);
+        return std::max(floor, uint64_t(768) << 20);
+    }
+    return std::max(floor, kMargin);
 }
 
 /// Positions the caches keep when a new sequence starts with `backed` positions mapped: all of them when giving the

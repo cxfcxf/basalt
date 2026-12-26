@@ -125,9 +125,10 @@ public:
         : m_(m), g_(m.geo()), ops_(&ops), cap_(cap), device_(m.card_device(card)), tier_lo_(m.tier_lo(card)) {}
     // prefill_ffn.cpp
     ~PrefillFfnImpl() override;
-    void* attention_loan() const override {
-        return peer_windows_ ? rows_ : nullptr;
-    }
+    void* attention_loan() const override { return peer_windows_ || lends_ ? rows_ : nullptr; }
+    float* shared_rows() const override { return compact_ ? rows_ : nullptr; }
+    bool compact_ = false;
+    bool lends_ = false;   // a compact chunk whose rows are large enough for the attention's scratch
     bool init(std::string& err, bool peer_windows);
     bool prime_files(int il, int rows, std::string& err) override;
     void chunk_layers(const std::vector<int>& tokens) override;

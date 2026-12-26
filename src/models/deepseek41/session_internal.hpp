@@ -347,6 +347,9 @@ private:
                 (void) cudaGetLastError();
                 exec = nullptr;
                 graph_pause_ = kGraphPause;
+                size_t total = 0;
+                if (core::gpu_mem_info(&graph_failed_free_, &total) != cudaSuccess) (void) cudaGetLastError();
+                graph_room_tried_ = false;
                 basalt::log::warn("basalt deepseek41", "no device memory for a window's graph: its kernels are launched one by one");
                 return body();
             }
@@ -356,8 +359,15 @@ private:
         return true;
     }
     int graph_pause_ = 0;
+    size_t graph_failed_free_ = 0;    // the card's free bytes when the pause began
+    bool graph_room_tried_ = false;   // this pause has had its one try at making room
 
     int graph_row(int T) const { return T - 1; }
+    cudaGraphExec_t& head_graph(int il, bool with_prev_tail, int T) {
+        const size_t set = (size_t) g_.n_layers * 2 * kMaxWindow, at = (lossy_ ? set : 0) + (adapter_ >= 0 ? 2 * set : 0);
+        return head_g_[at + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)];
+    }
+    bool prepare_graph_room(int T);
     bool run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T = 1);
     bool run_tail(int il, int64_t pos, int T = 1) {
         return run_graph(tail_g_[((adapter_ >= 0 ? kMaxWindow : 0) + (size_t) graph_row(T)) * g_.n_layers + il],

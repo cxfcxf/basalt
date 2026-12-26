@@ -61,6 +61,8 @@ public:
     virtual ~PrefillFfn() = default;
     // Scratch is valid only on the layer stream before prepare_routed and after join.
     virtual void* attention_loan() const { return nullptr; }
+    /// During elastic prefill the routed rows and the five Engram streams form one allocation.
+    virtual float* shared_rows() const { return nullptr; }
     /// Start a bounded set of file reads while the layer computes attention.
     virtual bool prime_files(int layer, int rows, std::string& err) = 0;
     /// Starts async D2H of router `ids` on a side stream right after the router kernel on `stream`, and primes the
