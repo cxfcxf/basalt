@@ -69,6 +69,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   more, smaller chunks share it. Each layer stages its experts once for the pass while each chunk keeps its own residual
   streams and positions. If even one chunk cannot fit, the engine halves its width and tries to fit the extra streams
   again at that width.
+  Chunks of at least 8,192 rows can use 256 MiB for index scores. Smaller chunks use up to 64 MiB at 1M context.
+  Attention processes up to 1,024 rows together even when scoring needs several passes.
   A final tail of up to 320 rows on one card or with off-card experts, or 32 rows on fully resident TP2 stays on the decode windows.
   A last piece above that, of up to 4,096 rows, is not counted among the three chunks: it joins the read's last pass as one more
   chunk, with a stream of its own sized to it (at most about 0.14 GiB), so it does not make a pass, and a sweep of the staging, of its own.
@@ -107,6 +109,8 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   two layers ahead of the products. Experts on a second card travel directly when peer access and a test copy succeed,
   otherwise through a page-locked host buffer. When direct peer copies are active, staging uses `cudaMalloc` memory outside
   the borrowed arena when free memory above the tier floor allows it, falling back to the borrowed arena when memory is tight.
+  On host-only links Nano sends routed activations to the peer for computation when its buffers fit. With multiple
+  slots, an 8,192-row window lets other slots decode between prompt chunks.
   The expert hidden rows reuse the mixer's projection buffer, and DeltaProduct and
   sparse attention share scratch because only one runs in each block. The buffers and staging can borrow VRAM from
   cached copies until decode starts. Expert homes stay in place. If even a 512-row chunk cannot fit, the engine

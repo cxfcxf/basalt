@@ -8,6 +8,7 @@
 // buffers and the staging are borrowed from the tier's copies while prompts are read (ExpertTier::lend) and given back
 // when the conversation decodes again (end).
 #pragma once
+#include "models/mistral5/peer_prompt.hpp"
 
 #include "models/mistral5/model.hpp"
 
@@ -17,6 +18,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -87,6 +89,7 @@ public:
     int pass_cap() const { return (int) pass_streams_.size(); }
     /// The most chunks of a read handed to the path at once, so at most that many rows (times kMaxChunk) to begin().
     int pass_limit() const;
+    PeerPrompt& peers() { return *peers_; }
     /// A short last piece of a read, of at most kTailRides rows, rides in the read's last pass as one more chunk with a stream
     /// of its own, sized to it (a chunk of the pass limit would be a whole sweep of the staging for a few rows). `rows` is that
     /// piece (0: none); set before begin() so that it lends the room, and before the read's passes are planned.
@@ -170,6 +173,7 @@ private:
     int64_t boundary_ = -1;   // mapped expert arena before a prompt inside an external loan
     bool began_ = false;
     int rows_ = 0;                      // the open buffers' rows
+    std::optional<PeerPrompt> peers_{std::in_place};
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
     // the buffers of the products
     int32_t *bounds1_ = nullptr, *blk1_ = nullptr;   // {0, rows} and its GEMM blocks, for plan_rows_ rows

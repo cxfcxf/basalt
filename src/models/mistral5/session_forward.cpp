@@ -389,7 +389,10 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
     if (w.prompt_rows(rows)) {   // a prompt chunk: the products on the tensor cores, every expert on the card or staged
         prompt_->route(x, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw, w.lat, stream_);
         adapt(w, {{At::LatDown, w.lat}}, g_.n_latent, x, rows, w.ad_zr);
-        prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
+        PeerPrompt& peers = prompt_->peers();
+        const bool away = peers.takes(mw.layer);   // a second card computes the rows of its own experts (moe_finish joins them)
+        if (away) peers.send(mw.layer, w.ids, w.rw, w.lat, rows, stream_);
+        prompt_->experts(mw.layer, w.lat, away ? peers.own() : w.ids, rows, w.ex_rows, stream_);
     } else {
         const int32_t* ids = moe_route(w, mw, x, rows, ring);
         decode_own(w, mw, rows, ids);
@@ -404,7 +407,13 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
                             warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0);
     else if (!w.prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
         m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
-    latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
+    if (w.prompt_rows(rows) && prompt_->peers().takes(mw.layer)) {
+        PeerPrompt& peers = prompt_->peers();
+        peers.run();   // the main card has the block's mixer and shared expert queued by now
+        latent_combine_part(w.ex_rows, w.rw, peers.own(), peers.join(stream_), rows, k, mw.lat_norm, g_.rms_eps, w.latn, stream_);
+    } else {
+        latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
+    }
     bf16(w, mw.lat_up.w, E, LT, w.latn, rows, out, E);
     adapt(w, {{At::LatUp, out}}, E, w.latn, rows, w.ad_zr);
     adapt(w, {{At::LatUpAfter, out}}, E, out, rows, w.ad_zr);
