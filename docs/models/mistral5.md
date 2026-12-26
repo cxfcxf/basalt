@@ -74,7 +74,7 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   and, with `--diag-tier-frozen`, beside a peer too.
   A last piece above that, of up to 4,096 rows, is not counted among the three chunks: it joins the read's last pass as one more
   chunk, with a stream of its own sized to it (at most about 0.14 GiB), so it does not make a pass, and a sweep of the staging, of its own.
-  With every off-card expert in RAM on one card, a read of at most one chunk (also a tail that joins no pass) can be a
+  With every off-card expert in RAM, a read of at most one chunk (also a tail that joins no pass) can be a
   routed read. Each layer's choices come back to the host first. The experts with the most rows are copied in and the CPU
   pool computes the others from RAM, as it does for a decode window, split by the measured link and pool times so that
   both end together. The expert copies on the card stay where they are. The engine reads a prompt this way when the times
@@ -178,6 +178,9 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   and N = 32,768, each slot can use 1,296 MiB for index keys and 5,084 MiB of pinned RAM. Prompt buffers include
   a shared 511.5 MiB staging area even for short prompts. Zero or N at least the context limit keeps the shared
   resident pool.
+- **Short reads beside a peer:** where the cards reach each other only through the host, a read of up to 8,192 new tokens
+  sends its rows to the peer's experts and gets their sums back. A longer read copies the experts to the main card. Such a
+  short read can be a routed read too: the peer computes its own experts' rows beside the copies and the CPU pool.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.

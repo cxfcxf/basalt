@@ -50,7 +50,10 @@ void PromptPath::routed_measure() {
     }
     all_locked_ = true;
     for (int l = 0; l < g.n_moe; ++l)
-        for (int e = 0; e < g.n_expert && all_locked_; ++e) all_locked_ = m_.tier()->locate(l, e).dev || m_.tier()->pinned_blob(l, e);
+        for (int e = 0; e < g.n_expert && all_locked_; ++e) {
+            const core::ExpertTier::Source src = m_.tier()->locate(l, e);
+            all_locked_ = src.dev || src.peer || m_.tier()->pinned_blob(l, e);
+        }
     const uint64_t need = routed_pin_need(room, core::kLinkProbeBytes);
     uint64_t left = 0;
     const bool told = routed_pins_left(left);
@@ -87,7 +90,7 @@ double PromptPath::held_copy_ms() const {
     std::vector<const uint8_t*> from;
     for (int l = 0; l < g.n_moe; ++l)
         for (int e = 0; e < g.n_expert && from.size() < kRounds * kCopies; ++e)
-            if (!tier->locate(l, e).dev && !tier->pinned_blob(l, e)) from.push_back(tier->ram_blob(l, e));
+            if (const auto src = tier->locate(l, e); !src.dev && !src.peer && !tier->pinned_blob(l, e)) from.push_back(tier->ram_blob(l, e));
     void* to = nullptr;
     bool ok = !from.empty() && cudaMalloc(&to, bytes) == cudaSuccess;
     double best = 0;
@@ -144,14 +147,14 @@ const char* PromptPath::routed_unfit() const {
     const core::ExpertTier* tier = m_.tier();
     if (core::current_device_unified_memory()) return "the card shares the host's memory";
     if (!tier || !tier->pool()) return "no CPU pool";
-    if (!tier->peers().empty()) return "a second card holds experts";
+    if (!tier->peers().empty() && !peers_->on()) return "a second card's experts are copied in";
     if (tier->visit_reads()) return "decode windows read experts from the file";   // they move the RAM copies
     if (m_.flags().reproducible || m_.flags().diag_tier_frozen) return "the text has to repeat";
     if (m_.vram_loan()) return "the prompt's buffers are lent out";   // the staging is one layer's then, a routed read copies into two
     const Geometry& g = m_.geo();
     for (int l = 0; l < g.n_moe; ++l)
         for (int e = 0; e < g.n_expert; ++e)
-            if (!tier->locate(l, e).dev && !tier->ram_blob(l, e)) return "not every expert off the card is in RAM";
+            if (const auto src = tier->locate(l, e); !src.dev && !src.peer && !tier->ram_blob(l, e)) return "not every expert off the card is in RAM";
     return nullptr;
 }
 
@@ -159,6 +162,7 @@ bool PromptPath::routed_pays(int rows) {
     if (rows == judged_rows_) return judged_;
     judged_rows_ = rows, judged_ = false;
     if (rows < 1 || rows > kMaxChunk || !acts_ || !routed_fits()) return false;   // acts_: the room is open
+    if (!m_.tier()->peers().empty() && !peers_take(rows_)) return false;   // a wide read copies the second card's experts in
     const Geometry& g = m_.geo();
     const core::ExpertTier* tier = m_.tier();
     if (timed_rows_ > 0) {
@@ -191,7 +195,7 @@ bool PromptPath::routed_pays(int rows) {
         int n = 0;
         bool locked = true;   // the driver page-locks whole layers
         for (int e = 0; e < g.n_expert; ++e)
-            if ((off[(size_t) e] = tier->locate(l, e).dev == nullptr)) ++n, locked = tier->pinned_blob(l, e) != nullptr;
+            if (const auto src = tier->locate(l, e); (off[(size_t) e] = !src.dev && !src.peer)) ++n, locked = tier->pinned_blob(l, e) != nullptr;
         const double copy_ms = copy_ms_.of(locked);
         const RoutedSplit s = choices_.expect(l, off.data(), rows, 2 * std::min(n, kRoutedStage), bk::cpu::MAXT, copy_ms, job_ms_);
         split += routed_layer_ms(s, copy_ms, job_ms_);
@@ -323,7 +327,7 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
     held_.clear();
     std::copy(up_h_.begin() + (size_t) l * NE, up_h_.begin() + (size_t) (l + 1) * NE, tab_h_);
     std::copy(dn_h_.begin() + (size_t) l * NE, dn_h_.begin() + (size_t) (l + 1) * NE, tab_h_ + NE);
-    const size_t down_off = (size_t) ((const uint8_t*) dn_h_[(size_t) l * NE] - (const uint8_t*) up_h_[(size_t) l * NE]);
+    const size_t down_off = tier->fmt(l).down_off;   // (an expert of the second card has no entry)
     for (int k = 0; k < copies; ++k) {
         const int e = order_[(size_t) k];
         uint8_t* to = staging_ + (size_t) k * slot;

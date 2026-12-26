@@ -313,7 +313,11 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
             prompt_->quantize_latent(w.lat, rows, stream_);
             scan_fork_ = mw.layer;
         } else {
-            prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
+            PeerPrompt& peers = prompt_->peers();
+            const bool away = peers.takes(mw.layer);   // a second card computes the rows of its own experts (moe_finish joins them)
+            if (away) peers.send(mw.layer, w.ids, w.rw, w.lat, rows, stream_);
+            if (away && prompt_->routed()) peers.run();   // the host waits for the choices anyway: the second card starts beside the pool
+            prompt_->experts(mw.layer, w.lat, away ? peers.own() : w.ids, rows, w.ex_rows, stream_);
         }
     } else {
         const int32_t* ids = moe_route(w, mw, x, rows, ring);
@@ -329,7 +333,11 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
     if (w.prompt_rows(rows)) prompt_->cpu_merge(w.ex_rows, stream_);   // the pool's rows of a routed read
     const bool fused = !w.prompt_rows(rows) && ring && m_.experts()->off_card() && !m_.experts()->peer() &&
                        !m_.experts()->all_on_card() && k == 10 && LT == 768;
-    if (fused) {
+    if (w.prompt_rows(rows) && prompt_->peers().takes(mw.layer)) {
+        PeerPrompt& peers = prompt_->peers();
+        if (!prompt_->routed()) peers.run();   // the main card has the block's mixer and shared expert queued by now
+        latent_combine_part(w.ex_rows, w.rw, peers.own(), peers.join(stream_), rows, k, mw.lat_norm, g_.rms_eps, w.latn, stream_);
+    } else if (fused) {
         auto bf16_bytes = [](const Bf16& m) { return (size_t) m.rows * (size_t) m.K * 2; };
         WarmRanges warm;
         size_t budget = m_.experts()->l2_warm_bytes();
