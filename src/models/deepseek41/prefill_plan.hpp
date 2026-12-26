@@ -20,7 +20,7 @@ constexpr uint64_t kShortMargin = 1ull << 28;      // ... and after a short one'
 constexpr int64_t kKeepPositions = 32768;          // a new sequence keeps the caches of this many positions
 constexpr uint64_t kTrimBytes = 256ull << 20;      // ... and gives back the rest only when it is at least this much
 constexpr int64_t kStageRows = 16384;              // (token, slot) rows one expert launch handles
-constexpr int kStageExperts = 32;                  // experts staged per launch, two launches in flight
+constexpr int kStageExperts = 8;                   // experts staged per launch, two launches in flight
 constexpr int kRing = 5;                           // layers of file experts read ahead
 constexpr int kRingPieces = kRing * 48;            // most experts the pinned ring of those reads holds
 constexpr size_t kFileBatch = 8;                   // active STQ experts per read submission
@@ -162,7 +162,8 @@ inline int64_t stage_rows(int64_t n_used, int chunk, int64_t experts = 0) {
 // projections can use the gap after them plus the space for the next four streams.
 // The final n columns of kv_dev hold the live attention output and are never borrowed.
 inline bool compact(const Dims& d, int chunk) {
-    return d.elastic_prefill && !d.stq_dq_bytes && d.n_used >= 4 && (chunk == kGridChunk || chunk == kGridChunk / 2);
+    return d.elastic_prefill && !d.stq_dq_bytes && d.n_used >= 4 &&
+           (chunk == kHomeChunk || chunk == kGridChunk || chunk == kGridChunk / 2);
 }
 inline uint64_t shared_attn_bytes(const Dims& d, int chunk) {
     const uint64_t room = (uint64_t) chunk * (uint64_t) d.n_used * (uint64_t) d.n_embd * 4;
@@ -170,7 +171,7 @@ inline uint64_t shared_attn_bytes(const Dims& d, int chunk) {
 }
 inline int64_t launch_rows(const Dims& d, int chunk) {
     // A single hot expert may receive every token. The launcher splits groups at the row limit.
-    if (compact(d, chunk)) return chunk == kGridChunk ? kGridChunk : 6 * kShortChunk;
+    if (compact(d, chunk)) return chunk >= kGridChunk ? chunk : 6 * kShortChunk;   // one expert may take every token
     return stage_rows(d.n_used, chunk, d.n_expert);
 }
 
@@ -178,7 +179,7 @@ inline int64_t launch_rows(const Dims& d, int chunk) {
 inline uint64_t fixed_bytes(const Dims& d, int chunk) {
     const uint64_t R = (uint64_t) launch_rows(d, chunk);
     const uint64_t q8 = (uint64_t) d.n_embd * R * 36 / 32 + (uint64_t) d.n_ff_exp * R * 36 / 32;
-    // STQ/EXL3 prefill stages one expert per ring slot (not kStageExperts=32 for MMQ), freeing ~960 MiB/card.
+    // STQ/EXL3 prefill stages one expert per ring slot (not kStageExperts for MMQ), freeing ~960 MiB/card.
     const uint64_t stage_exp = d.stq_dq_bytes > 0 ? 1ull : (uint64_t) kStageExperts;
     return q8 + R * (uint64_t) d.n_ff_exp * 8 + 2 * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_fixed_bytes +
            d.stq_dq_bytes;
@@ -243,6 +244,22 @@ inline uint64_t prompt_margin(const Dims& d, int chunk, uint64_t free, uint64_t 
         return std::max(floor, uint64_t(768) << 20);
     }
     return std::max(floor, kMargin);
+}
+
+/// The least a compact chunk leaves free, and what the real allocations may take past the plan.
+constexpr uint64_t kCompactFloor = 768ull << 20;
+constexpr uint64_t kWideSlack = 48ull << 20;
+
+/// The most of `n` rows, in whole chunks unless it is all of them, whose cache growth `fits` allows.
+template <class Fits>
+int wide_rows(int n, int chunk, Fits fits) {
+    if (fits(n)) return n;
+    int lo = 0, hi = (n - 1) / chunk;
+    while (lo < hi) {
+        const int mid = lo + (hi - lo + 1) / 2;
+        if (fits(mid * chunk)) lo = mid; else hi = mid - 1;
+    }
+    return lo * chunk;
 }
 
 /// Positions the caches keep when a new sequence starts with `backed` positions mapped: all of them when giving the

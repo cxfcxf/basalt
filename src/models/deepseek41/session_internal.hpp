@@ -275,6 +275,7 @@ private:
     int64_t saved_lookups_ = 0;
     // session_prompt.cpp
     bool make_prefill_fit(int tokens, std::string& err);
+    int wide_rows(int64_t pos, int n, int plan_tokens);
     uint64_t prefill_lend_bytes(int tokens) const;
     void lend_tiers(uint64_t need_bytes = 0);
     bool ensure_positions(int64_t positions, std::string& err);
@@ -456,6 +457,7 @@ private:
     float* hand_coef_ = nullptr;
     float* h_feat_ = nullptr;         // the feature rows a stage waits for, per slot and row
     std::unique_ptr<Prefill> prefill_;
+    int prefill_cap_ = 0;         // the chunk prefill_'s workspaces hold
     bool short_prompt_ = false;   // prefill_ is a short read's and stays between reads
     bool in_prompt_ = false;      // a multi-chunk prompt is in flight (more chunks follow)
     int reopen_plan_ = 0;         // a read closed between its chunks for the windows: the tokens its path was planned for

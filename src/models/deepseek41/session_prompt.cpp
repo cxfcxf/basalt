@@ -39,6 +39,33 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
             const bool kept = open_prompt_path(plan_tokens);
             if (!kept && plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(plan_tokens));
+            // A long read takes its first rows in home chunks while the caches are short, then the grid chunk for the rest.
+            int wide = 0;
+            if (!short_prompt_) {
+                wide = wide_rows(r.pos, r.n_tokens, plan_tokens);
+                if (wide > 0 && r.n_tokens - wide <= prefillp::kStepPrompt) wide = 0;   // the rest must be a read too
+                if (wide > 0) {
+                    if (!ensure_positions(r.pos + wide, err)) return positions_failed(err);
+                    if (!prefill_ && !make_prefill_fit(plan_tokens, err)) return prompt_no_room(err);
+                    tap_features();
+                    kv_valid_ = std::min(kv_valid_, r.pos);
+                    if (!prefill_->run(r.tokens, wide, r.pos, r.rows_after < 0 ? -1 : r.rows_after + (r.n_tokens - wide), hist_,
+                                       err, r)) return prompt_failed(err);
+                    kv_valid_ = (int64_t) hist_.size();
+                    if (prefill_->left_rows()) whole_from_ = prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow);
+                    if (r.stop && r.stop()) {
+                        if (!r.more) close_prompt_path();
+                        return {};
+                    }
+                }
+                if (wide != 0 && prefill_) {   // the grid chunk's workspaces take the place of the home chunk's
+                    prefill_->cancel_ahead();
+                    for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
+                    prefill_.reset();
+                    prefill_cap_ = 0;
+                }
+                if (wide < 0) wide = 0;
+            }
             // the caches take their memory before the prompt workspaces do
             if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
             if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
@@ -69,7 +96,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (split_) prefill_->open_split_shares(plan_tokens, /*allow_skip=*/r.rows_after >= 0);
             tap_features();
             kv_valid_ = std::min(kv_valid_, r.pos);
-            if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r, r.next_tokens, r.next_n))
+            model::PrefillCallbacks rest = r;
+            if (wide > 0 && r.progress) rest.progress = [&r, wide](int read) { r.progress(wide + read); };
+            if (wide > 0 && r.live) rest.live = [&r, wide](int read) { r.live(wide + read); };
+            if (!prefill_->run(r.tokens + wide, batched - wide, r.pos + wide, r.rows_after, hist_, err, rest, r.next_tokens, r.next_n))
                 return prompt_failed(err);
             kv_valid_ = (int64_t) hist_.size();
             if (prefill_->left_rows()) whole_from_ = prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow);
@@ -293,7 +323,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
     int plan_t = beside ? prefillp::kShortChunk : tokens;   // the token count the standing plan was made for
     prefillp::Fit fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
     if (!beside && d.elastic_prefill) {
-        for (int c : {prefillp::kGridChunk, prefillp::kGridChunk / 2}) {
+        for (int c : {prefillp::kHomeChunk, prefillp::kGridChunk, prefillp::kGridChunk / 2}) {
             if (c <= fit.chunk || c / 2 >= plan_t) continue;
             if (prefillp::chunk_bytes(d, c, plan_t) + prefillp::prompt_margin(d, c, free_b, floor_b, plan_t) <= free_b) {
                 fit.chunk = c;
@@ -318,7 +348,10 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         LayerOps* ops_a[2] = {op_[0].get(), op_[1].get()};
         void* sts[2] = {stream_on(0), stream_on(head_)};
         prefill_ = split_ ? make_prefill(m_, ops_a, sts, cap, e) : make_prefill(m_, *op_[0], stream_on(0), cap, e);
-        const uint64_t keep = beside ? margin : prefillp::prompt_margin(d, cap, free_b, floor_b, plan_t);
+        // The planned reserve only picks the size. The real allocations round up a little, so confirm a compact chunk
+        // against the least reserve it may leave instead of halving it over a few MiB.
+        const uint64_t keep = beside ? margin : prefillp::compact(d, cap) ? std::max(floor_b, prefillp::kCompactFloor)
+                                              : prefillp::prompt_margin(d, cap, free_b, floor_b, plan_t);
         const uint64_t after = prefillp::chunk_bytes(d, cap, plan_t) - prefillp::workspace_bytes(d, cap) + keep;
         uint64_t left = free_b;
         bool fits = prefill_ != nullptr;
@@ -337,6 +370,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
                                   (unsigned long long) (free_b >> 20), (unsigned long long) (left >> 20),
                                   (unsigned long long) (keep >> 20));
             if (short_prompt_) holder = this;
+            prefill_cap_ = cap;
             return true;
         }
         prefill_.reset();
@@ -376,6 +410,25 @@ void Session::lend_tiers(uint64_t need_bytes) {
             }
         }
     }
+}
+
+// How the home chunk serves the rows [pos, pos + n): 0 all of them or none (nothing to change), -1 none and its open
+// workspaces have to go, else the rows to read with it before the caches' growth takes the room it needs.
+int Session::wide_rows(int64_t pos, int n, int plan_tokens) {
+    const prefillp::Dims d = m_.prompt_dims();
+    if (split_ || !d.elastic_prefill || !prefillp::compact(d, prefillp::kHomeChunk)) return 0;
+    if (prefill_ ? prefill_cap_ != prefillp::kHomeChunk : plan_tokens <= prefillp::kGridChunk) return 0;
+    std::string e;
+    uint64_t free_b = 0, total_b = 0;
+    if (!core::device_memory(m_.card_device(0), free_b, total_b, e)) return 0;
+    const core::ExpertTier* tier = ops_->expert_tier(e);
+    const uint64_t keep = std::max<uint64_t>(tier ? tier->free_floor() : 0, prefillp::kCompactFloor) + (prefill_ ? 0
+                          : prefillp::chunk_bytes(d, prefillp::kHomeChunk, plan_tokens) + prefillp::kWideSlack);
+    const int rows = prefillp::wide_rows(n, prefillp::kHomeChunk,
+                                         [&](int k) { return free_b >= keep + ops_->kv_growth(pos + k); });
+    if (rows == n) return 0;
+    if (rows > 0) basalt::log::info("basalt deepseek41", "elastic prefill: home chunk for %d of %d rows from %lld", rows, n, (long long) pos);
+    return rows > 0 ? rows : prefill_ ? -1 : 0;
 }
 
 bool Session::ensure_positions(int64_t positions, std::string& err) {

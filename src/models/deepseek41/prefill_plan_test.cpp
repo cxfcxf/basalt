@@ -149,9 +149,15 @@ int main() {
         a.attn_fixed_bytes = 480 * MiB;
         Dims b = a;
         b.elastic_prefill = true;
-        for (int cap : {256, 512, 1024, 8192, 16384})
+        for (int cap : {256, 512, 1024, 16384})
             CHECK(workspace_bytes(b, cap) == workspace_bytes(a, cap));
-        CHECK(launch_rows(b, 4096) == 4096 && launch_rows(b, 2048) == 6144);
+        CHECK(launch_rows(b, 8192) == 8192 && launch_rows(b, 4096) == 4096 && launch_rows(b, 2048) == 6144);
+        CHECK(workspace_bytes(b, 8192) < workspace_bytes(a, 8192));
+        // the home chunk serves whole chunks up to where the caches' growth takes its room, or every row
+        const auto until = [](int most) { return [most](int k) { return k <= most; }; };
+        CHECK(wide_rows(658410, 8192, until(658410)) == 658410 && wide_rows(658410, 8192, until(440000)) == 434176);
+        CHECK(wide_rows(658410, 8192, until(658409)) == 80 * 8192 && wide_rows(658410, 8192, until(8191)) == 0);
+        CHECK(wide_rows(8192, 8192, until(100)) == 0 && wide_rows(8193, 8192, until(8192)) == 8192);
         CHECK(shared_attn_bytes(b, 4096) == 416 * MiB && shared_attn_bytes(b, 2048) == 0);
         CHECK(workspace_bytes(a, 4096) - workspace_bytes(b, 4096) ==
               736 * MiB + fixed_bytes(a, 4096) - fixed_bytes(b, 4096));
