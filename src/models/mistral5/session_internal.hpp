@@ -16,9 +16,6 @@
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
-
-struct HostKvCopyTestAccess;
-struct SaveReusingCellsTestAccess;
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/adapter/apply.hpp"
 #include "models/mistral5/draft_batch_collect.hpp"
@@ -280,22 +277,11 @@ public:
     size_t running_bytes() const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t* head) override;
-    bool copies_cells() const override { return !m_.tp2() && kv_layers_.empty(); }
+    bool copies_cells() const override { return !m_.tp2(); }
     bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
     model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
-    size_t cells_bytes(int64_t positions) const override {
-        if (!kv_layers_.empty()) {
-            size_t row = (size_t) idx_cs_;
-            for (int64_t c : kv_layer_cs_) row += (size_t) c;
-            return (size_t) positions * row;
-        }
-        return (size_t) positions * (size_t) (cs_ + idx_cs_);
-    }
-    size_t cells_capture_bytes(int64_t positions, const core::ConversationKvReuse* reuse) const override;
+    size_t cells_bytes(int64_t positions) const override { return (size_t) positions * (size_t) cs_; }
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
-    bool reuses_restored_cells() const override { return true; }
-    model::Result save_reusing_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
-                                     core::ConversationKvReuse& reuse, size_t* reused_bytes) override;
     std::vector<size_t> park_prefault_sizes(int64_t positions) const override;
     model::Result save_park_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
                                   core::ConversationSegmentPool* pool) override;
@@ -351,8 +337,6 @@ protected:
     bool batch_end(std::optional<cudaError_t> synced) override;
 
 private:
-    friend struct ::HostKvCopyTestAccess;
-    friend struct ::SaveReusingCellsTestAccess;
     friend class PromptPath;
     friend class TpPromptPath;
     /// A batch window's segment: its session's rows [row0, row0 + rows) at pos, its keys' bound.
@@ -424,7 +408,7 @@ private:
     bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err,
                       const model::PrefillCallbacks& callbacks, int base,
                       const model::PrefillImageSpan* images = nullptr, int n_images = 0,
-                      const model::PrefillTextSpan* text = nullptr, int64_t kv_end = 0);
+                      const model::PrefillTextSpan* text = nullptr);
     bool prompt_end(std::string& err, bool defer_peer = false);
     bool can_resize() const;
     bool sync_experts(std::string& err);
@@ -466,13 +450,6 @@ private:
     void destroy_tp2();
     bool ensure_tp2(int64_t positions, bool& refused, std::string& err);
     void kv_trim_tp2(int64_t positions);
-    int64_t reusable_prefix(int64_t positions, const core::ConversationKvReuse& reuse) const;
-    model::Result save_cells_from(std::vector<core::ConversationKv>& kv, int64_t positions, int64_t copy_from,
-                                  core::ConversationSegmentPool* pool, size_t* reused_bytes);
-    void keep_restored(int64_t pos) {
-        if (pos < restored_tokens_) restored_tokens_ = std::max<int64_t>(0, pos);
-        if (restored_tokens_ == 0) restored_image_ = 0;
-    }
     bool settle_tp2(int64_t pos, std::string& err);
     bool mtp_history_tp2(int rank, Work& w, int rows, const int32_t* staged_io, const float* h, std::string& err,
                          int mtp_slot = -1);
@@ -550,14 +527,8 @@ private:
     int64_t backed_ = 0;                      // the positions backed
     bool idle_kept_ = false;                  // kv_trim(0) kept fixed state and first cell granule mapped for reuse
     int64_t cells_valid_ = 0;                 // positions with completed cells in VRAM
-    uintptr_t restored_image_ = 0;            // kv.data() of the image last restored into this slot
-    int64_t restored_tokens_ = 0;             // prefix still matching that restored image
-    int64_t cs_ = 0;                          // the KV cell stride (single-array path)
-    uint8_t* cells_ = nullptr;                // the KV cells' range: position p's at cells_ + p * cs_
-    int64_t idx_cs_ = 0;                      // optional split indexer cell stride (0 when interleaved in cells_)
-    uint8_t* idx_cells_ = nullptr;            // optional split indexer cells' range in VRAM
-    std::vector<uint8_t*> kv_layers_;         // per-layer contiguous KV ranges in host NUMA VMM
-    std::vector<int64_t> kv_layer_cs_;        // per-layer KV row stride in bytes
+    int64_t cs_ = 0;                          // the cell stride
+    uint8_t* cells_ = nullptr;                // the cells' range: position p's at cells_ + p * cs_
     std::vector<SdsaCache> caches_;           // [sparse attention layer]
     SdsaCache mtp_cache_;
     // the DeltaProduct states: kept ([layer][heads][V][K]), a window's after its last row, its convolution histories

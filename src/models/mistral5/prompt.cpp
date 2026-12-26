@@ -1,6 +1,5 @@
 // src/models/mistral5/prompt.cpp - the prompt path's buffers, its borrowing from the tier, its products and the staging
 // of the experts off the card (prompt.hpp).
-#include "models/mistral5/kv_stage_plan.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/idle_kv_recycle.hpp"
 
@@ -79,13 +78,11 @@ PromptPath::~PromptPath() {
     free_all();
     close_files();
     routed_close();
-    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_, pass_ev_[0], pass_ev_[1], link_ev_[0], link_ev_[1], pass_link_ev_[0], pass_link_ev_[1],
-                          kv_src_ready_, kv_copied_})
+    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_, pass_ev_[0], pass_ev_[1], link_ev_[0], link_ev_[1], pass_link_ev_[0], pass_link_ev_[1]})
         if (e) cudaEventDestroy(e);
     if (io_h_) cudaFreeHost(io_h_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
     if (copy_) cudaStreamDestroy(copy_);
-    if (kv_copy_) cudaStreamDestroy(kv_copy_);
     const auto& peers = m_.tier()->peers();
     for (size_t c = 0; c < bounce_.st.size(); ++c) {
         int prev = 0;
@@ -152,12 +149,11 @@ bool PromptPath::open_bounce(std::string& err) {
 }
 
 bool PromptPath::init(std::string& err) {
-    if (cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaStreamCreateWithFlags(&kv_copy_, cudaStreamNonBlocking) != cudaSuccess) {
+    if (cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) != cudaSuccess) {
         err = "cannot create the prompt's copy stream";
         return false;
     }
-    for (cudaEvent_t* e : {&copied_[0], &copied_[1], &done_[0], &done_[1], &staged_, &kv_src_ready_, &kv_copied_})
+    for (cudaEvent_t* e : {&copied_[0], &copied_[1], &done_[0], &done_[1], &staged_})
         if (cudaEventCreateWithFlags(e, cudaEventDisableTiming) != cudaSuccess) {
             err = "cannot create the prompt's events";
             return false;
@@ -282,7 +278,6 @@ cudaError_t PromptPath::alloc_all() {
 void PromptPath::free_all() {
     // No transfer may outlive the scratch it uses, including the initial clear on an error path.
     if (copy_) cudaStreamSynchronize(copy_);
-    if (kv_copy_) cudaStreamSynchronize(kv_copy_);
     file_ring_.begin_pass();   // drops what an unfinished pass had read ahead
     file_on_ = false;
     for (void* p : bufs_.owned) cudaFree(p);
@@ -291,17 +286,6 @@ void PromptPath::free_all() {
     bufs_.left = 0;
     staging_ = nullptr;
     stage_n_ = 0;
-    if (kv_stage_) {
-        if (!kv_stage_loan_) cudaFree(kv_stage_);
-        kv_stage_loan_ = false;
-        kv_stage_ = nullptr;
-    }
-    kv_stage_cap_ = 0;
-    kv_pass_end_ = 0;
-    kv_chunk_end_ = 0;
-    kv_pass_staged_ = 0;
-    kv_pass_layer_ = -1;
-    kv_copy_pending_ = false;
     *w_ = Work{};
     eb_ = ExpertBufs{};
     pass_streams_.clear();
@@ -333,7 +317,7 @@ bool PromptPath::ping_direct_peers(std::string& err) {
     return true;
 }
 
-bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err, int pass_chunks, int64_t kv_end) {
+bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err, int pass_chunks) {
     if (!ping_direct_peers(err)) return false;
     last_peer_ping_ = std::chrono::steady_clock::now();
     rows = std::max(rows, expect_);
@@ -341,10 +325,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
     const int total_rows = pass_chunks > 1 ? pass_chunks * want : rows;
-    if (m_.context() > 0 && kv_end > m_.context()) kv_end = m_.context();
-    const bool kv_fits = !kv_stage_loan_ || kv_end <= 0 ||
-                         kv_stage_loan_fits((uint64_t) kv_end, kv_row_bytes(m_.kv_fmt()), kv_stage_cap_);
-    if (began_ && !aged_ && kv_fits && rows_ >= want && (pass_chunks <= 1 || pass_cap() >= pass_chunks) &&
+    if (began_ && !aged_ && rows_ >= want && (pass_chunks <= 1 || pass_cap() >= pass_chunks) &&
         tier_epoch_ == m_.tier()->backing_epoch() && take_open(st, total_rows)) return true;
     if (began_ && !end(st, err)) return false;
     rows_ = want;
@@ -641,28 +622,6 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     }
     bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(L, g.clamp);
-    // A direct host KV read can stall an entire pass. Give one layer priority over the optional
-    // scan buffers, before lent_copy assigns the remaining prefix to displaced experts.
-    if (m_.kv_host_vmm() && !protect && boundary_ < 0 && bufs_.base && bufs_.left && m_.context() > 0) {
-        size_t free_b = 0, total_b = 0;
-        const cudaError_t mem = core::gpu_mem_info(&free_b, &total_b);
-        if (mem != cudaSuccess && mem != cudaErrorMemoryAllocation) {
-            free_all();
-            err = std::string("cannot query free memory for host KV staging: ") + cudaGetErrorString(mem);
-            return false;
-        }
-        if (mem != cudaSuccess) (void) cudaGetLastError();
-        const uint64_t keep = tier->free_floor() + kKvStageMargin;
-        const uint64_t spare = mem == cudaSuccess && free_b > keep ? free_b - keep : 0;
-        const uint64_t bytes = kv_stage_loan_bytes_for((uint64_t) m_.context(), kv_end > 0 ? (uint64_t) kv_end : 0,
-                                                       kv_row_bytes(m_.kv_fmt()), bufs_.left, spare);
-        if (bytes) {
-            bufs_.left -= bytes;
-            kv_stage_ = bufs_.base + bufs_.left;
-            kv_stage_cap_ = bytes;
-            kv_stage_loan_ = true;
-        }
-    }
     uint64_t untouched = 0;
     if (!alloc_scan_fork(protect, protect ? loan : bufs_.left, kMargin, untouched, err)) return false;
     if (!alloc_gdp_tc_buf(protect, untouched, kMargin, untouched, err)) return false;

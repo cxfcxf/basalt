@@ -288,9 +288,6 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     if (pack_.geo.mtp_layers == 0 || req.spec < 2) pack_.experts.resize((size_t) pack_.geo.n_moe);
     cudaGetDevice(&device_);
     kv_ = req.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
-    kv_host_vmm_ = req.kv_host_vmm && core::vmm::host_granularity() > 0;
-    if (req.kv_host_vmm && !kv_host_vmm_)
-        basalt::log::warn("basalt mistral5", "--kv-resident host requested, but host NUMA VMM is unavailable; using VRAM KV cells");
     const Geometry& g = pack_.geo;
     local_geo_ = g;
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "mistral5: " + e}; };
@@ -443,9 +440,9 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     kv_pool_[0].pool.set_budget(pool_budget);
     const uint64_t need = sz.need, cells = sz.cells;
     reserve_mib_ = reserve.mib;
-    basalt::log::info("basalt mistral5", "%d slot%s: KV pool %.0f MiB (cells %.0f%s, a slot's state %.0f), shared scratch %.0f MiB",
+    basalt::log::info("basalt mistral5", "%d slot%s: KV pool %.0f MiB (cells %.0f, a slot's state %.0f), shared scratch %.0f MiB",
                       slots_, slots_ > 1 ? "s" : "", (double) kv_pool_[0].pool.budget() / 1048576.0, (double) cells / 1048576.0,
-                      kv_host_vmm_ ? " host-VMM" : "", (double) slot_bytes(g, mtp_, verify_rows_) / 1048576.0,
+                      (double) slot_bytes(g, mtp_, verify_rows_) / 1048576.0,
                       (double) batch_bytes(g, batch_rows_, verify_rows_, want) / 1048576.0);
     const uint64_t reserved = (uint64_t) reserve.mib * kMiB;
     if (need + reserved > free_b)
@@ -544,11 +541,6 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
         s.profile_layer_lo = 0;
     }
     s.lend_segment = 128ull << 20;   // a long prompt borrows part of the copies (PromptPath::begin)
-    if (sizing.kv_host_bytes > 0) {
-        const uint64_t kv_host = sizing.kv_host_bytes;
-        s.host.bytes = [kv_host] { return kv_host; };
-        reads.planned_ram_bytes += kv_host;
-    }
     s.sparse_down = true;
     // The final layer is the drafter. Its weights keep the pack layout.
     if (slots_ == 1 && mtp_ && req.gpus.cards.size() <= 1 && g.n_moe == 28 && layers == g.n_moe + 1 &&
@@ -572,8 +564,6 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     const core::ExpertTier::Reserve res = tier_reserve(sizing);
     const uint64_t keep = platform::ram_reserve();
     if (platform::HostMemory hm; platform::host_available_memory(hm)) tier_ram_room_ = core::ram_tier_room(hm, keep, true, core::plan_reserve(keep) - keep);
-    kv_host_bytes_ = sizing.kv_host_bytes;
-    tier_ram_room_ -= std::min(tier_ram_room_, kv_host_bytes_);   // host KV cells are backed only as a conversation grows
     if (!tier_->open(res, tier_rows_, reads, err)) return false;
     stage_experts_ = g.n_expert;
     return true;

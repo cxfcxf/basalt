@@ -27,7 +27,6 @@ namespace bk = basalt::kernels;
 // What the driver still backs for the routed reads' pins, where it tells. Host K/V is page-locked as conversations grow, so its cells come first.
 bool PromptPath::routed_pins_left(uint64_t& left) const {
     const bool told = core::host_pin_left(left);
-    left -= std::min(left, m_.kv_host_bytes());
     return told;
 }
 

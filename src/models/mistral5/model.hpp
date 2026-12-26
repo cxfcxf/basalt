@@ -16,9 +16,6 @@
 #include "models/mistral5/pack.hpp"
 #include "models/mistral5/tp_experts.hpp"
 #include "models/mistral5/tp_worker.hpp"
-
-struct HostKvCopyTestAccess;
-struct SaveReusingCellsTestAccess;
 #include "models/mistral5/vision.hpp"
 
 #include <cstdint>
@@ -150,8 +147,6 @@ public:
     const float* readout(int rank = 0) const { return readout_[rank]; }
     const float* output_norm(int rank = 0) const { return output_norm_[rank]; }
     KvFmt kv_fmt() const { return kv_; }
-    bool kv_host_vmm() const { return kv_host_vmm_; }
-    uint64_t kv_host_bytes() const { return kv_host_bytes_; }   ///< every slot's cells in host memory at the full context
     int device(int rank = 0) const { return rank == 0 ? device_ : dev1_; }
     const model::LoadRequest& flags() const { return flags_; }
     int drafts() const { return drafts_; }   ///< the MTP's drafts after an anchor (0: no drafting)
@@ -227,8 +222,6 @@ public:
     void tp_recover_or_exit(int wait_ms);
 
 private:
-    friend struct ::HostKvCopyTestAccess;
-    friend struct ::SaveReusingCellsTestAccess;
     struct KSplitJob {
         uint64_t stage_off = 0;
         void* dst0 = nullptr;
@@ -300,7 +293,6 @@ private:
     std::vector<BlockWeights> blocks_[2];
     MtpWeights mtp_w_[2];
     bool mtp_ = false;
-    bool kv_host_vmm_ = false;
     int drafts_ = 0;
     std::vector<void*> dev_[2];
     uint8_t* dense_arena_ = nullptr;
@@ -329,7 +321,7 @@ private:
     int64_t ctx_ = kDefaultContext;
     int reserve_mib_ = 0;
     bool prompt_peer_windows_ = false;
-    uint64_t prompt_reserve_bytes_ = 0, tier_ram_room_ = 0, kv_host_bytes_ = 0;
+    uint64_t prompt_reserve_bytes_ = 0, tier_ram_room_ = 0;
     std::unique_ptr<core::ExpertTier> tier_;
     std::unique_ptr<TierExperts> experts_;
     std::unique_ptr<TpExpertStore> tp_experts_;
@@ -380,7 +372,6 @@ uint64_t scratch_bytes(const Geometry& g, int rows, int verify_rows, int64_t con
 struct Sizing {
     int slots = 1, batch_rows = 0, verify_rows = kRows;
     uint64_t cells = 0, pool = 0, need = 0, lendable = 0;
-    uint64_t kv_per_token = 0, kv_host_bytes = 0;
     uint64_t slot = 0, prompt_room = 0;
     bool fill_prompt_room = false;   // copies beside the homes fill the idle prompt room
 };
