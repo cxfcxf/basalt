@@ -411,9 +411,12 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
 
     const uint64_t free_b = c.free > c.weights + kContextBytes ? c.free - c.weights - kContextBytes : 0;
     const Sizing sz = size_start(g, kv, mtp, drafts, want, req, experts, free_b);
+    p.host.pinned += sz.host_tail;   // the streamed K/V's pages (--kv-resident), taken as a prompt grows
     c.weights += vhead_bytes(g, experts, sz, req.expert_cache, free_b, c.reserve);
     const uint64_t available = c.free > c.weights ? c.free - c.weights : 0;
     if (!p.why.empty()) {
+    } else if (req.kv_resident < 0) {
+        p.why = "mistral5: --kv-resident must be >= 0";
     } else if (req.kv_floor != 0) {
         p.why = "mistral5: --kv-pool N|full: the pool holds one conversation of the context and the slots' state; no floor";
     } else if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
@@ -428,7 +431,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // what the start backs on the card beside the tier: the shared scratch and the slots' state, which come out of `need`
     // (the tier keeps it free), and the pool's first pages
     c.kv_full = sz.pool;
-    c.kv_per_token = cell_bytes(g, kv, mtp);
+    c.kv_per_token = sz.per_token;
     const core::ExpertTier::Reserve r = tier_reserve(sz);
 
     model::TierAsk t;
@@ -470,7 +473,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                           req.gpus.mode == program::GpuMode::Peer ? &peers : nullptr);
     // the start's own bytes beside the tier, counted after it (the tier's reserve keeps them free)
     model::CardMemory& m = p.cards.front();
-    m.workspace = scratch_bytes(g, sz.batch_rows, sz.verify_rows, want, mtp);
+    m.workspace = scratch_bytes(g, sz.batch_rows, sz.verify_rows, want, mtp) + sz.gather;
     const bool peer = req.gpus.mode == program::GpuMode::Peer && p.cards.size() > 1;
     if (p.why.empty()) {
         m.runtime = kRuntimeBytes - (peer ? kPeerMainLess : 0);

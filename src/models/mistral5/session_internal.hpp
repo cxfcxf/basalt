@@ -43,8 +43,13 @@ constexpr int kHistoryRows = 40;   // the MTP rows of the slots of one draft_bat
 constexpr int kGridRows = 16384;
 constexpr int kAdaptedRows = 1024;   // the rows of a prompt chunk whose MLP goes at a time when an adapter changes it
 
+struct CellImage;
+
 /// The forward's scratch for `R` rows (a decode window's, or a prompt slice's).
 struct Work {
+    uint8_t* kv_stage = nullptr;   // one sparse layer's mapped rows during prompt processing
+    int64_t prompt_end = 0, kv_stage_end = 0;
+    int kv_stage_layer = -1;
     int R = 0;
     bool prompt = false;
     // Only a prompt chunk owns the prompt products. Wide verification always uses decode kernels.
@@ -131,8 +136,8 @@ struct BatchScratch {
         std::vector<Item> items;
     } hist;
     cudaEvent_t stage_ev[kStage] = {};
-    const uint8_t** row_kv = nullptr;     // device [sparse attention layers + the MTP block][kBatchCap]: each row's cache
-    const uint8_t** row_kv_h = nullptr;   // pinned [kStage][...]: its staging
+    KvRows* row_kv = nullptr;     // device [sparse attention layers + the MTP block][kBatchCap]: each row's cache
+    KvRows* row_kv_h = nullptr;   // pinned [kStage][...]: its staging
     GdpSeg* gseg = nullptr;               // device [kWindowSegsMax]: the segments' DeltaProduct buffers
     GdpSeg* gseg_h = nullptr;             // pinned [kStage][kWindowSegsMax]
     uint64_t* draw_ids = nullptr;         // device [2][kBatchCap]: each slot's draw seed, then its draw index (batch_draw_all)
@@ -141,6 +146,7 @@ struct BatchScratch {
     kernels::SamplerParams rows_p[kBatchCap];   // the slots' settings batch_draw_together found for this window
     uint64_t stage_n = 0;
     std::vector<void*> bufs;
+    uint8_t* gathered = nullptr;   // selected mapped KV rows shared by solo and batched windows
     model::BatchShared shared;
     ~BatchScratch();
 };
@@ -482,9 +488,18 @@ private:
     core::PooledKv pk_;                       // the cells and the state, from the model's KV pool
     int64_t backed_ = 0;                      // the positions backed
     bool idle_kept_ = false;                  // kv_trim(0) kept fixed state and first cell granule mapped for reuse
+    // Index rows always stay on the card. Mapped pages hold the layers' packed K/V rows side by side.
+    std::vector<uint8_t*> mapped_, mapped_dev_;
+    size_t page_bytes_ = 0;
+    bool init_cells(bool mtp, std::string& err);
+    bool grow_tail(int64_t positions, std::string& err);
+    void trim_tail(int64_t positions);
+    size_t pages_for(int64_t positions) const;
+    size_t layer_offset(int layer) const;
+    CellImage cell_image() const;
     int64_t cells_valid_ = 0;                 // positions with completed cells in VRAM
     int64_t cs_ = 0;                          // the cell stride
-    uint8_t* cells_ = nullptr;                // the cells' range: position p's at cells_ + p * cs_
+    uint8_t* cells_ = nullptr;                // base of interleaved cells, or the index range if split
     std::vector<SdsaCache> caches_;           // [sparse attention layer]
     SdsaCache mtp_cache_;
     // the DeltaProduct states: kept ([layer][heads][V][K]), a window's after its last row, its convolution histories

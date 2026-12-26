@@ -143,6 +143,8 @@ public:
     void draft_ctx(const int32_t* prompt, int64_t n, int32_t pick, void* stream);
     const float* readout(int rank = 0) const { return readout_[rank]; }
     const float* output_norm(int rank = 0) const { return output_norm_[rank]; }
+    int64_t resident() const { return resident_; }
+    uint64_t tail_bytes() const { return (uint64_t) (ctx_ - resident_) * kv_row_bytes(kv_); }
     KvFmt kv_fmt() const { return kv_; }
     int device(int rank = 0) const { return rank == 0 ? device_ : dev1_; }
     const model::LoadRequest& flags() const { return flags_; }
@@ -178,8 +180,8 @@ public:
     TpPromptPath& tp_prompt() const { return *tp_prompt_; }
     BatchScratch& batch(int rank = 0) const { return *batch_[rank]; }
     bool shared_init(std::string& err);
-    /// The sessions' KV pool: one conversation of the whole context's cells and every slot's state (continuous.md). In
-    /// --gpu-mode tensor each card of the pair has its own, of the same cells.
+    /// The sessions' KV pool: one shared context or a full context per streamed slot and every slot's state (continuous.md).
+    /// In --gpu-mode tensor each card of the pair has its own, of the same cells.
     core::SharedKvPool& kv_pool(int rank = 0) const { return kv_pool_[rank]; }
     int reserve_mib() const { return reserve_mib_; }
     // Unified memory can raise the initial floor above the configured VRAM reserve without a loan.
@@ -302,6 +304,8 @@ private:
     const float* readout_[2] = {};
     const float* output_norm_[2] = {};
     uint64_t weight_bytes_ = 0;
+    int64_t resident_ = 0;
+    size_t gather_bytes_ = 0;
     KvFmt kv_ = KvFmt::Fp8;
     int device_ = 0, fd_ = -1;
     int64_t ctx_ = kDefaultContext;
@@ -355,6 +359,8 @@ uint64_t scratch_bytes(const Geometry& g, int rows, int verify_rows, int64_t con
 struct Sizing {
     int slots = 1, batch_rows = 0, verify_rows = kRows;
     uint64_t cells = 0, pool = 0, need = 0, lendable = 0;
+    int64_t resident = 0;
+    uint64_t host_tail = 0, stage = 0, gather = 0, per_token = 0;
     uint64_t slot = 0, prompt_room = 0;
 };
 int verify_window_rows(const model::LoadRequest& req, int drafts);
