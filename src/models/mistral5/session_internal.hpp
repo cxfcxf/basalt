@@ -252,17 +252,10 @@ public:
     size_t running_bytes() const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t* head) override;
-    bool copies_cells() const override { return !m_.tp2() && kv_layers_.empty(); }
+    bool copies_cells() const override { return !m_.tp2(); }
     bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
     model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
-    size_t cells_bytes(int64_t positions) const override {
-        if (!kv_layers_.empty()) {
-            size_t row = (size_t) idx_cs_;
-            for (int64_t c : kv_layer_cs_) row += (size_t) c;
-            return (size_t) positions * row;
-        }
-        return (size_t) positions * (size_t) (cs_ + idx_cs_);
-    }
+    size_t cells_bytes(int64_t positions) const override { return (size_t) positions * (size_t) cs_; }
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     std::vector<size_t> park_prefault_sizes(int64_t positions) const override;
     model::Result save_park_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
@@ -490,12 +483,8 @@ private:
     int64_t backed_ = 0;                      // the positions backed
     bool idle_kept_ = false;                  // kv_trim(0) kept fixed state and first cell granule mapped for reuse
     int64_t cells_valid_ = 0;                 // positions with completed cells in VRAM
-    int64_t cs_ = 0;                          // the KV cell stride (single-array path)
-    uint8_t* cells_ = nullptr;                // the KV cells' range: position p's at cells_ + p * cs_
-    int64_t idx_cs_ = 0;                      // optional split indexer cell stride (0 when interleaved in cells_)
-    uint8_t* idx_cells_ = nullptr;            // optional split indexer cells' range in VRAM
-    std::vector<uint8_t*> kv_layers_;         // per-layer contiguous KV ranges in host NUMA VMM
-    std::vector<int64_t> kv_layer_cs_;        // per-layer KV row stride in bytes
+    int64_t cs_ = 0;                          // the cell stride
+    uint8_t* cells_ = nullptr;                // the cells' range: position p's at cells_ + p * cs_
     std::vector<SdsaCache> caches_;           // [sparse attention layer]
     SdsaCache mtp_cache_;
     // the DeltaProduct states: kept ([layer][heads][V][K]), a window's after its last row, its convolution histories

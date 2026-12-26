@@ -144,7 +144,6 @@ public:
     const float* readout(int rank = 0) const { return readout_[rank]; }
     const float* output_norm(int rank = 0) const { return output_norm_[rank]; }
     KvFmt kv_fmt() const { return kv_; }
-    bool kv_host_vmm() const { return kv_host_vmm_; }
     int device(int rank = 0) const { return rank == 0 ? device_ : dev1_; }
     const model::LoadRequest& flags() const { return flags_; }
     int drafts() const { return drafts_; }   ///< the MTP's drafts after an anchor (0: no drafting)
@@ -283,7 +282,6 @@ private:
     std::vector<BlockWeights> blocks_[2];
     MtpWeights mtp_w_[2];
     bool mtp_ = false;
-    bool kv_host_vmm_ = false;
     int drafts_ = 0;
     std::vector<void*> dev_[2];
     uint16_t* embd_host_ = nullptr;
@@ -357,7 +355,6 @@ uint64_t scratch_bytes(const Geometry& g, int rows, int verify_rows, int64_t con
 struct Sizing {
     int slots = 1, batch_rows = 0, verify_rows = kRows;
     uint64_t cells = 0, pool = 0, need = 0, lendable = 0;
-    uint64_t kv_per_token = 0, kv_host_bytes = 0;
     uint64_t slot = 0, prompt_room = 0;
 };
 int verify_window_rows(const model::LoadRequest& req, int drafts);
