@@ -87,22 +87,39 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     z.slots = std::max(1, req.sessions);
     z.batch_rows = z.slots > 1 ? std::max(kRows, model::batch_window_rows(z.slots, drafts + 1, kBatchCap)) : 0;
     z.verify_rows = verify_window_rows(req, drafts);
-    z.cells = cell_bytes(g, kv, mtp) * (uint64_t) context + (uint64_t) z.slots * (4ull << 20);
+    // Each streamed slot can grow to a full context. At startup only the first slot's cells
+    // need backing. The other slots reclaim expert copies as their conversations grow.
+    z.resident = req.kv_resident > 0 ? std::min(req.kv_resident, context) : context;
+    const uint64_t kv_bytes = g.sdsa_layers() * kv_row_bytes(kv) + (mtp ? kv_row_bytes(KvFmt::Bf16) : 0);
+    const int64_t tail = context - z.resident;
+    const uint64_t padding = (uint64_t) z.slots * (4ull << 20);
+    const uint64_t cell = cell_bytes(g, kv, mtp);
+    const uint64_t one = cell * context - kv_bytes * tail;
+    z.cells = one * (tail ? z.slots : 1) + padding;
+    z.per_token = tail ? cell - kv_bytes : cell;
+    if (tail) {
+        const uint64_t pages = (tail + kKvPage - 1) / kKvPage;
+        z.host_tail = z.slots * pages * kKvPage * kv_bytes;
+        z.stage = tail * kv_row_bytes(kv);
+        const int rows = z.batch_rows ? z.batch_rows : z.verify_rows;
+        z.gather = (uint64_t) rows * g.top_k * kv_row_bytes(mtp ? KvFmt::Bf16 : kv);
+    }
     // Admission and the pool still count the whole context. Automatic copies can use the unbacked
     // tail past the default context; Session::ensure returns segments as the cells map. A peer
     // primary with roomy RAM homes is copies-only (0 main-card homes; plan_homes homes places on
     // the main card only when RAM falls short, and those placements keep the tier's lend guards),
     // so the same lendable tail applies there; the temporary decode copies gated by
     // automatic_copies stay single-card only. The VMM probe runs last, inside the slot/context
-    // guards, so ineligible starts never touch the device.
+    // guards, so ineligible starts never touch the device. Only a fully resident cache lends its tail.
     // Each slot keeps its own default context.
     const bool peer_auto = req.gpus.mode == program::GpuMode::Peer && automatic_placement(req);
     const int64_t kept = kDefaultContext * z.slots;
-    if (context > kept && ((z.slots == 1 && automatic_copies(req)) || (peer_auto && vmm_lazy_ok(req))))
+    if (z.resident == context && context > kept && ((z.slots == 1 && automatic_copies(req)) || (peer_auto && vmm_lazy_ok(req))))
         z.lendable = cell_bytes(g, kv, mtp) * (uint64_t) (context - kept);
     const uint64_t state = slot_bytes(g, mtp, z.verify_rows);
     z.pool = z.cells + (uint64_t) z.slots * state;
-    z.need = z.cells + core::policy::slot_state_room(state, z.slots, req.diag_tier_frozen) + batch_bytes(g, z.batch_rows, z.verify_rows, context) + kModuleRoom;
+    z.need = one + padding + core::policy::slot_state_room(state, z.slots, req.diag_tier_frozen) +
+             batch_bytes(g, z.batch_rows, z.verify_rows, context) + z.gather + kModuleRoom;
     uint64_t one_each = 0;
     for (const ExpertLayer& el : layers) {
         const uint64_t aligned = (el.blob_bytes + 255) / 256 * 256;
@@ -112,7 +129,7 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     // One text session budgets the full KV beside homes. The image encoder can borrow copies, never fixed homes.
     if (req.vision || z.slots > 1 || req.gpus.cards.size() > 1 ||
         core::policy::staging_possible(free_b, one_each, 2 * z.slot, g.n_expert))
-        z.prompt_room = PromptPath::reserve_bytes(g, context);
+        z.prompt_room = PromptPath::reserve_bytes(g, context) + z.stage;
     z.fill_prompt_room = req.gpus.cards.size() <= 1;
     return z;
 }
@@ -591,18 +608,26 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     slots_ = sz.slots;
     batch_rows_ = sz.batch_rows;
     verify_rows_ = sz.verify_rows;
-    // Let the pool grow across all slots when VMM backs pages lazily (non-TP2), while keeping
+    if (req.kv_resident < 0) return fail("--kv-resident must be >= 0");
+    resident_ = sz.resident;
+    gather_bytes_ = sz.gather;
+    if (resident_ < want) {
+        const uint64_t kv_bytes = g.sdsa_layers() * kv_row_bytes(kv_) + (mtp_ ? kv_row_bytes(KvFmt::Bf16) : 0);
+        basalt::log::info("basalt mistral5", "KV streaming: first %lld positions on card, %.2f MiB per mapped page",
+                          (long long) resident_, (double) (kv_bytes * kKvPage) / 1048576.0);
+    }
+    // Without streamed rows, let the pool grow across all slots when VMM backs pages lazily (non-TP2), while keeping
     // size_start()'s startup reservation and memory_plan's single-context projection unchanged.
-    const bool grow_pool = req.gpus.mode != program::GpuMode::Tensor && slots_ > 1 && vmm_lazy_ok(req);
+    const bool grow_pool = req.gpus.mode != program::GpuMode::Tensor && slots_ > 1 && resident_ >= want && vmm_lazy_ok(req);
     const uint64_t pool_budget =
-        sz.pool + (grow_pool ? (uint64_t) (slots_ - 1) * sz.kv_per_token * (uint64_t) want : 0);
+        sz.pool + (grow_pool ? (uint64_t) (slots_ - 1) * sz.per_token * (uint64_t) want : 0);
     kv_pool_[0].pool.set_budget(pool_budget);
     const uint64_t need = sz.need, cells = sz.cells;
     reserve_mib_ = reserve.mib;
     basalt::log::info("basalt mistral5", "%d slot%s: KV pool %.0f MiB (cells %.0f, a slot's state %.0f), shared scratch %.0f MiB",
                       slots_, slots_ > 1 ? "s" : "", (double) kv_pool_[0].pool.budget() / 1048576.0, (double) cells / 1048576.0,
                       (double) slot_bytes(g, mtp_, verify_rows_) / 1048576.0,
-                      (double) batch_bytes(g, batch_rows_, verify_rows_, want) / 1048576.0);
+                      (double) (batch_bytes(g, batch_rows_, verify_rows_, want) + sz.gather) / 1048576.0);
     const uint64_t reserved = (uint64_t) reserve.mib * kMiB;
     if (need + reserved > free_b)
         return {model::Status::Error, core::refuse_settings(models::context_room_refusal(want, need + reserved, reserved, free_b))};
@@ -722,6 +747,11 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     const core::ExpertTier::Reserve res = tier_reserve(sizing);
     const uint64_t keep = platform::ram_reserve();
     if (platform::HostMemory hm; platform::host_available_memory(hm)) tier_ram_room_ = core::ram_tier_room(hm, keep, true, core::plan_reserve(keep) - keep);
+    tier_ram_room_ -= std::min(tier_ram_room_, sizing.host_tail);
+    // Tail pages grow after load. Leave their RAM free when placing experts.
+    reads.planned_ram_bytes += sizing.host_tail;
+    if (sizing.host_tail)
+        basalt::log::info("basalt mistral5", "mapped KV budget %.0f MiB across %d slots", (double) sizing.host_tail / kMiB, slots_);
     if (!tier_->open(res, tier_rows_, reads, err)) return false;
     stage_experts_ = g.n_expert;
     return true;

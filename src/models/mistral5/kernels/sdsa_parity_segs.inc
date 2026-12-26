@@ -14,13 +14,13 @@ void test_idx_segs(cudaStream_t st, bool bench) {
         for (int i = 0; i < count; ++i) {
             const Slot s = slots[i];
             auto& c = caches[i];
-            c.idx_cs = i % 2 ? 144 : kIdxRowBytes;
+            c.index_cs = i % 2 ? 144 : kIdxRowBytes;
             // Back only the visible keys, not the padded bucket. Different strides, scales and key permutations
             // make crossing sessions observable. A small alphabet forces ties across chunk and merge boundaries.
-            std::vector<uint8_t> keys((size_t) s.visible * c.idx_cs);
+            std::vector<uint8_t> keys((size_t) s.visible * c.index_cs);
             const float scale = std::ldexp(1.f, i % 5 - 3);
             for (int p = 0; p < s.visible; ++p) {
-                uint8_t* key = keys.data() + (size_t) p * c.idx_cs;
+                uint8_t* key = keys.data() + (size_t) p * c.index_cs;
                 key[0] = (uint8_t) (0x30 + rng() % 24);
                 std::memcpy(key + kIdxDim, &scale, sizeof(scale));
                 values[i].push_back(host_e4m3(key[0]) * scale);

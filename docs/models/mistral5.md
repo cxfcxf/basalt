@@ -102,7 +102,7 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 
 ## Memory
 
-The projections, the head and the caches sit on the main card. The embedding stays in RAM. With ample RAM, the card
+The projections, the head and, by default, the caches sit on the main card. The embedding stays in RAM. With ample RAM, the card
 can cache copies of experts held in RAM (about 270 of 512 a layer on a 32 GB card). With less RAM, the shared expert
 tier can give some experts a permanent home on the card.
 
@@ -170,6 +170,14 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   a conversation needs it (a peer primary only when its card supports lazy VMM backing for the KV array). The
   engine checks that the full context fits at startup. Fixed placements and expert homes still reserve the full amount.
   Extra copies can speed up decode, but reclaiming their space for a long prompt can delay the first token.
+- **Streaming:** set `--kv-resident N` to keep the first N positions of each slot and all index keys on the card.
+  The remaining K/V rows grow and shrink in pinned RAM in pages of 2,048 positions (10.25 MiB each with MTP).
+  The plan leaves room for these pages per slot before placing experts. Decode gathers selected rows into
+  shared GPU scratch once per layer. Prompt chunks in a pass share one layer's staged tail and copy only new rows.
+  Each streamed slot can grow to a full context, subject to available device memory. With MTP, a 1,048,576 context
+  and N = 32,768, each slot can use 1,296 MiB for index keys and 5,084 MiB of pinned RAM. Prompt buffers include
+  a shared 511.5 MiB staging area even for short prompts. Zero or N at least the context limit keeps the shared
+  resident pool.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.
@@ -290,6 +298,7 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
   columns in the last 4,096 prompt tokens (the mapping must be unique and agree with the start of any unfinished
   row). The model verifies every token and keeps only the matching prefix. Sampling and grammars keep the ordinary window.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
+- `--kv-resident N`: positions per slot to keep on the card ([memory](#memory), default 0 keeps all).
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).
 
