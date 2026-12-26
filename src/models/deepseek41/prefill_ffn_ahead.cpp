@@ -215,7 +215,7 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
     const bool adaptive = T >= 128 && pinned > 0 && host.share_rows == prefillp::kCpuShareRows &&
                           prefillp::adaptive_cpu_allowed(m_.cards(), tier_->peer() != nullptr, has_stq_,
                                                         m_.tiers().reproducible, m_.tiers().pool_workers) &&
-                          !active_share(tl) && ensure_cpu_rates(il, rates);
+                          ensure_cpu_rates(il, rates);
     if (adaptive) {
         int first_nb = 0;
         int64_t first_rows = 0;
@@ -236,6 +236,7 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
             const auto src = tier_->locate(tl, e);
             // early_.match() only keeps slots whose expert falls in the first two launch groups.
             const bool is_early = has_early && idx < early_win && early_.staged(e, src.pinned);
+            if (src.peer) continue;   // the second card's own: neither the main card's work nor the CPU's
             if (src.pinned && !is_early) ram.push_back(e);
             else {
                 main_rows += (int64_t) by[(size_t) e].size();

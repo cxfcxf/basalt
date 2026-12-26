@@ -479,7 +479,8 @@ inline uint64_t stq_peer_reserve_bytes(const StqPeerDims& d) {
 // The layer split count alone cannot rule out a peer, even when this layer has no peer share.
 // Zero configured workers selects the startup default. Calibration also checks the live pool size.
 inline bool adaptive_cpu_allowed(int cards, bool peer, bool has_stq, bool reproducible, int workers) {
-    return cards == 1 && !peer && !has_stq && !reproducible && workers != 1;
+    (void) peer;   // beside a peer card the CPU takes from what the peer does not
+    return cards == 1 && !has_stq && !reproducible && workers != 1;
 }
 
 struct CpuExpertRows {

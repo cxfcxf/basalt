@@ -416,7 +416,8 @@ int main() {
     // One split card can still have a peer. A single STQ layer rules out the whole mixed pack.
     CHECK(adaptive_cpu_allowed(1, false, false, false, 0));
     CHECK(adaptive_cpu_allowed(1, false, false, false, 2));
-    CHECK(!adaptive_cpu_allowed(1, true, false, false, 2));
+    CHECK(adaptive_cpu_allowed(1, true, false, false, 2));
+    CHECK(!adaptive_cpu_allowed(1, true, true, false, 2));
     CHECK(!adaptive_cpu_allowed(1, false, true, false, 2));
     CHECK(!adaptive_cpu_allowed(2, false, false, false, 2));
     CHECK(!adaptive_cpu_allowed(1, false, false, true, 2));
