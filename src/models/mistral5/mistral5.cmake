@@ -60,7 +60,7 @@ if(BUILD_TESTING)
   target_link_libraries(mistral5_cell_image_test PRIVATE model_mistral5)
   basalt_gpu_test(NAME mistral5_cell_image_test COMMAND mistral5_cell_image_test)
   add_executable(mistral5_peer_prompt_test tests/models/mistral5/peer_prompt_test.cpp src/models/mistral5/peer_prompt.cpp)
-  target_link_libraries(mistral5_peer_prompt_test PRIVATE mistral5_peer_kernels ${_gpu_runtime_target})
+  target_link_libraries(mistral5_peer_prompt_test PRIVATE mistral5_peer_kernels kernels_cpu ${_gpu_runtime_target})
   basalt_gpu_test(NAME mistral5_peer_prompt_test COMMAND mistral5_peer_prompt_test)
   set_tests_properties(mistral5_peer_prompt_test PROPERTIES SKIP_RETURN_CODE 77)
   add_executable(mistral5_memory_plan_test tests/models/mistral5/memory_plan_test.cpp

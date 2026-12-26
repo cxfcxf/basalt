@@ -46,18 +46,37 @@ __device__ __forceinline__ void mma(float (&d)[4], const H2 (&a)[4], H2 b0, H2 b
 }
 
 struct Stage {
-    unsigned w[kTileRows][kRawWords];      // the rows' blocks as they lie
+    unsigned w[kTileRows][kRawWords];      // the rows' blocks as they lie; column-major: 128 columns of 64 bytes, then 4 groups' scales
     uint2 x[kPeerTile][kTileCols / 4];     // FP16 activations, 4 columns an entry
 };
 
+// The column-major down matrix (kernels::cpu::mxfp4_permute_down_colmajor): groups of 32 columns, each L scales and then the
+// columns of L / 2 bytes, whose byte 32 h + b holds row 64 h + b (low) and row 64 h + 32 + b (high). Word i of a tile's stage.
+constexpr int kColWords = kTileRows / 2 / 4;          // a column's rows of a tile
+__device__ __forceinline__ const unsigned* col_word(const uint8_t* mat, int row0, int k0, int i) {
+    const int col = i / kColWords;
+    if (col < kTileCols)
+        return reinterpret_cast<const unsigned*>(mat + (size_t) ((k0 + col) / 32) * (L * 17) + L + (col & 31) * (L / 2) + row0 / 2) + i % kColWords;
+    const int s = i - kTileCols * kColWords;
+    return reinterpret_cast<const unsigned*>(mat + (size_t) (k0 / 32 + s / (kTileRows / 4)) * (L * 17) + row0) + s % (kTileRows / 4);
+}
+// Columns c .. c + 3 at the tile's row r: a byte a column, r's code low and row r + 32's high.
+__device__ __forceinline__ unsigned col_codes(const uint8_t* cols, int c, int r) {
+    const uint8_t* at = cols + c * kColWords * 4 + (r >> 6) * 32 + (r & 31);
+    return at[0] | at[kColWords * 4] << 8 | at[2 * kColWords * 4] << 16 | (unsigned) at[3 * kColWords * 4] << 24;
+}
+
 // A warp has 16 of the block's rows and 8 C tokens. Within a block's 32 columns a thread's own are the eight of one code
 // word: columns 4 t .. +3 (low nibbles) and 16 + 4 t .. +3 (high), for the weights and the activations alike.
-template <bool down, int C>
+template <bool down, bool COL, int C>
 __device__ void tile(Stage& m, const PeerGroup& g, const PeerPair* pairs, const half* x, const float* scale, float cap, void* out,
                      int row0) {
     constexpr int n = down ? I : L, all = down ? L : I;
     constexpr size_t row_bytes = (size_t) n / 32 * 17;
-    const int id = threadIdx.x, lane = id & 31, r = lane >> 2, t = lane & 3, mine = (id >> 5) * 16 + r;
+    const int id = threadIdx.x, lane = id & 31, r = lane >> 2, t = lane & 3, warp = id >> 5;
+    // a thread's two rows: `apart` rows from each other, in a column-major matrix the two codes of a byte
+    constexpr int apart = COL ? 32 : 8;
+    const int mine = COL ? (warp >> 2) * 64 + (warp & 3) * 8 + r : warp * 16 + r;
     const uint8_t* mat = g.blob + (down ? (size_t) I * (L / 32 * 17) : 0);
     float acc[C][4];
 #pragma unroll
@@ -73,7 +92,8 @@ __device__ void tile(Stage& m, const PeerGroup& g, const PeerPair* pairs, const 
         for (int j = 0; j < kW; ++j) {
             const int i = j * 256 + id;
             if (i < kTileRows * kRawWords)
-                w[j] = reinterpret_cast<const unsigned*>(mat + (size_t) (row0 + i / kRawWords) * row_bytes + k0 / 32 * 17)[i % kRawWords];
+                w[j] = COL ? *col_word(mat, row0, k0, i)
+                           : reinterpret_cast<const unsigned*>(mat + (size_t) (row0 + i / kRawWords) * row_bytes + k0 / 32 * 17)[i % kRawWords];
         }
 #pragma unroll
         for (int j = 0; j < kX; ++j) {
@@ -96,16 +116,28 @@ __device__ void tile(Stage& m, const PeerGroup& g, const PeerPair* pairs, const 
         __syncthreads();
 #pragma unroll
         for (int b = 0; b < 4; ++b) {
-            const int at = (17 * b + 1) / 4 + t, sh = 8 * ((17 * b + 1) & 3);   // the thread's code word, not aligned
-            const unsigned w0 = sh ? __funnelshift_r(m.w[mine][at], m.w[mine][at + 1], sh) : m.w[mine][at];
-            const unsigned w1 = sh ? __funnelshift_r(m.w[mine + 8][at], m.w[mine + 8][at + 1], sh) : m.w[mine + 8][at];
-            const int sw = 17 * b / 4, ss = 8 * (17 * b & 3);
-            const float f0 = __uint_as_float((m.w[mine][sw] >> ss & 255u) << 23), f1 = __uint_as_float((m.w[mine + 8][sw] >> ss & 255u) << 23);
+            unsigned c0, c1, c2, c3;   // the codes of the thread's low and high columns, for its two rows
+            float f0, f1;
+            if constexpr (COL) {
+                const auto* cols = reinterpret_cast<const uint8_t*>(m.w);
+                const uint8_t* scales = cols + kTileCols * kColWords * 4 + b * kTileRows;
+                const int c = 32 * b + 4 * t;
+                const unsigned lo = col_codes(cols, c, mine), hi = col_codes(cols, c + 16, mine);
+                c0 = low4(lo), c1 = low4(lo >> 4), c2 = low4(hi), c3 = low4(hi >> 4);
+                f0 = __uint_as_float((unsigned) scales[mine] << 23), f1 = __uint_as_float((unsigned) scales[mine + apart] << 23);
+            } else {
+                const int at = (17 * b + 1) / 4 + t, sh = 8 * ((17 * b + 1) & 3);   // the thread's code word, not aligned
+                const unsigned w0 = sh ? __funnelshift_r(m.w[mine][at], m.w[mine][at + 1], sh) : m.w[mine][at];
+                const unsigned w1 = sh ? __funnelshift_r(m.w[mine + 8][at], m.w[mine + 8][at + 1], sh) : m.w[mine + 8][at];
+                const int sw = 17 * b / 4, ss = 8 * (17 * b & 3);
+                f0 = __uint_as_float((m.w[mine][sw] >> ss & 255u) << 23), f1 = __uint_as_float((m.w[mine + 8][sw] >> ss & 255u) << 23);
+                c0 = low4(w0), c1 = low4(w1), c2 = low4(w0 >> 4), c3 = low4(w1 >> 4);
+            }
             H2 a[2][4];
-            widen(low4(w0), a[0][0], a[0][2]);
-            widen(low4(w1), a[0][1], a[0][3]);
-            widen(low4(w0 >> 4), a[1][0], a[1][2]);
-            widen(low4(w1 >> 4), a[1][1], a[1][3]);
+            widen(c0, a[0][0], a[0][2]);
+            widen(c1, a[0][1], a[0][3]);
+            widen(c2, a[1][0], a[1][2]);
+            widen(c3, a[1][1], a[1][3]);
 #pragma unroll
             for (int c = 0; c < C; ++c) {
                 const int tok = 8 * c + r;
@@ -126,7 +158,7 @@ __device__ void tile(Stage& m, const PeerGroup& g, const PeerPair* pairs, const 
     for (int c = 0; c < C; ++c)
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const int p = 8 * c + 2 * t + (i & 1), row = row0 + mine + (i & 2) * 4;
+            const int p = 8 * c + 2 * t + (i & 1), row = row0 + mine + (i & 2 ? apart : 0);
             if (p >= g.n) continue;
             const PeerPair& to = pairs[g.first + p];
             const size_t at = (size_t) (g.first + p) * all + row;
@@ -140,16 +172,16 @@ __device__ void tile(Stage& m, const PeerGroup& g, const PeerPair* pairs, const 
 }
 
 // Grid (matrix rows / 128, groups).
-template <bool down>
+template <bool down, bool COL>
 __global__ void __launch_bounds__(256) tiles_kernel(const PeerGroup* groups, const PeerPair* pairs, const half* x, const float* scale,
                                                     float cap, void* out) {
     __shared__ Stage m;
     const PeerGroup g = groups[blockIdx.y];
     const int row = blockIdx.x * kTileRows;
-    if (g.n <= 8) tile<down, 1>(m, g, pairs, x, scale, cap, out, row);
-    else if (g.n <= 16) tile<down, 2>(m, g, pairs, x, scale, cap, out, row);
-    else if (g.n <= 32) tile<down, 4>(m, g, pairs, x, scale, cap, out, row);
-    else tile<down, 8>(m, g, pairs, x, scale, cap, out, row);
+    if (g.n <= 8) tile<down, COL, 1>(m, g, pairs, x, scale, cap, out, row);
+    else if (g.n <= 16) tile<down, COL, 2>(m, g, pairs, x, scale, cap, out, row);
+    else if (g.n <= 32) tile<down, COL, 4>(m, g, pairs, x, scale, cap, out, row);
+    else tile<down, COL, 8>(m, g, pairs, x, scale, cap, out, row);
 }
 
 // A block a row: the row in FP16 under its own scale, its largest value far from FP16's ends.
@@ -228,11 +260,14 @@ void peer_rows_half(const float* x, uint16_t* y, float* scale, int rows, void* s
 }
 
 void peer_experts(const PeerGroup* groups, int n_groups, const PeerPair* pairs, const uint16_t* x, const float* scale, float cap,
-                  uint16_t* mid, float* out, void* stream) {
+                  uint16_t* mid, float* out, void* stream, bool colmajor_down) {
     if (n_groups <= 0) return;
     const cudaStream_t s = (cudaStream_t) stream;
-    tiles_kernel<false><<<dim3(I / kTileRows, n_groups), 256, 0, s>>>(groups, pairs, reinterpret_cast<const half*>(x), scale, cap, mid);
-    tiles_kernel<true><<<dim3(L / kTileRows, n_groups), 256, 0, s>>>(groups, pairs, reinterpret_cast<const half*>(mid), nullptr, cap, out);
+    tiles_kernel<false, false><<<dim3(I / kTileRows, n_groups), 256, 0, s>>>(groups, pairs, reinterpret_cast<const half*>(x), scale, cap, mid);
+    const dim3 grid(L / kTileRows, n_groups);
+    const auto* h = reinterpret_cast<const half*>(mid);
+    if (colmajor_down) tiles_kernel<true, true><<<grid, 256, 0, s>>>(groups, pairs, h, nullptr, cap, out);
+    else tiles_kernel<true, false><<<grid, 256, 0, s>>>(groups, pairs, h, nullptr, cap, out);
     check("peer_experts");
 }
 

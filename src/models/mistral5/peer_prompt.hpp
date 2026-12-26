@@ -30,9 +30,10 @@ struct PeerPair {
 
 /// y, scale: x [rows][768] rounded to FP16 under a scale a row.
 void peer_rows_half(const float* x, uint16_t* y, float* scale, int rows, void* stream);
-/// out [pair][768] = w * down(relu2(up(x[row]))) of the groups' pairs; mid [pair][4096] is scratch.
+/// out [pair][768] = w * down(relu2(up(x[row]))) of the groups' pairs; mid [pair][4096] is scratch. colmajor_down: the down
+/// matrices are column-major (kernels::cpu::mxfp4_permute_down_colmajor).
 void peer_experts(const PeerGroup* groups, int n_groups, const PeerPair* pairs, const uint16_t* x, const float* scale, float cap,
-                  uint16_t* mid, float* out, void* stream);
+                  uint16_t* mid, float* out, void* stream, bool colmajor_down = false);
 /// Each row's pairs slots[r][0..k) in [lo, hi) of `out` (from lo) added to sum [rows][768]; lo 0 starts the sums.
 void peer_sum(const int* slots, int k, const float* out, int lo, int hi, float* sum, int rows, void* stream);
 /// own[i] = -1 where away[ids[i]], else ids[i].
@@ -59,7 +60,7 @@ public:
     uint64_t main_bytes(int rows) const { return (uint64_t) rows * ((uint64_t) k_ * 4 + kPeerLatent * 6 + 4) + 1024; }
     /// The experts taken in place: blobs [n_layers * n_expert] on the layer's card (null: not taken), card_of [n_layers]
     /// the index of its card (-1: none). Written before a read's first chunk.
-    bool place(std::vector<const uint8_t*> blobs, std::vector<int> card_of, std::string& err);
+    bool place(std::vector<const uint8_t*> blobs, std::vector<int> card_of, std::string& err, bool colmajor_down = false);
     bool takes(int layer) const { return on_ && layer >= 0 && layer < n_layers_ && taken_[(size_t) layer] > 0; }
 
     /// Layer `l`'s rows on their way to the host; own choices (the second card's as -1) in own().
@@ -81,7 +82,7 @@ private:
         int pairs_max = 0;
         std::vector<void*> bufs;
     };
-    bool on_ = false;
+    bool on_ = false, colmajor_down_ = false;
     int main_ = 0, rows_ = 0, k_ = 0, n_layers_ = 0, n_expert_ = 0;
     float cap_ = 0.f;
     std::vector<Card> cards_;

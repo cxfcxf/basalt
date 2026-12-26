@@ -1,6 +1,7 @@
 // tests/models/mistral5/peer_prompt_test.cpp - a prompt chunk's experts on a second card (PeerPrompt) against a double-precision
 // reference: random MXFP4 blobs in the pack's layout, random choices, every visible card as the second one in turn.
 #include "models/mistral5/peer_prompt.hpp"
+#include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -63,7 +64,11 @@ int main() {
         }
     }
     int bad = 0, tested = 0;
-    for (int dev = 0; dev < n_dev; ++dev) {
+    auto turned = blobs;   // the down matrices column-major
+    for (int ex = 0; ex < NE; ++ex) basalt::kernels::cpu::mxfp4_permute_down_colmajor(turned.data() + ex * kBlob + kBlob / 2, L, I);
+    for (int run = 0; run < 2 * n_dev; ++run) {
+        const int dev = run / 2;
+        const bool colmajor = run % 2 != 0;
         cudaSetDevice(0);
         PeerPrompt p;
         std::string err;
@@ -77,7 +82,7 @@ int main() {
         p.main_buffers(ROWS, take);
         cudaSetDevice(dev);
         auto* db = (uint8_t*) take(blobs.size());
-        cudaMemcpy(db, blobs.data(), blobs.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(db, (colmajor ? turned : blobs).data(), blobs.size(), cudaMemcpyHostToDevice);
         cudaSetDevice(0);
         std::vector<const uint8_t*> at(2 * NE, nullptr);
         for (int ex = 0; ex < 9; ++ex) at[(size_t) NE + ex] = db + ex * kBlob;   // the second layer's
@@ -87,7 +92,7 @@ int main() {
         auto* dy = (float*) take(x.size() * 4);
         cudaStream_t st = nullptr;
         cudaStreamCreate(&st);
-        if (!p.place(at, {-1, 0}, err) || p.takes(0) || !p.takes(1)) ++bad, std::printf("card %d: the table is wrong\n", dev);
+        if (!p.place(at, {-1, 0}, err, colmajor) || p.takes(0) || !p.takes(1)) ++bad, std::printf("card %d: the table is wrong\n", dev);
         std::vector<float> part(want.size()), y(want.size());
         for (int round = 0; round < 2; ++round) {   // twice: the buffers are used again
             p.send(1, di, dw, dx, ROWS, st);
@@ -117,7 +122,7 @@ int main() {
         const double rel = std::sqrt(err2 / ref2), crel = std::sqrt(cerr2 / cref2);
         cudaDeviceProp prop{};
         cudaGetDeviceProperties(&prop, dev);
-        std::printf("card %d (%s): sums off by %.2e, combined rows by %.2e (relative)\n", dev, prop.name, rel, crel);
+        std::printf("card %d (%s, %s): sums off by %.2e, combined rows by %.2e (relative)\n", dev, prop.name, colmajor ? "column-major" : "row-major", rel, crel);
         if (!(rel < 2e-3) || !(crel < 2e-3)) ++bad;
         cudaStreamDestroy(st);
         for (void* q : bufs) cudaFree(q);
