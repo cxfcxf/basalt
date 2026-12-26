@@ -103,7 +103,8 @@ bool PeerPrompt::init(int main, const std::vector<int>& cards, int rows, int k, 
     return true;
 }
 
-bool PeerPrompt::place(std::vector<const uint8_t*> blobs, std::vector<int> card_of, std::string& err) {
+bool PeerPrompt::place(std::vector<const uint8_t*> blobs, std::vector<int> card_of, std::string& err, bool colmajor_down) {
+    colmajor_down_ = colmajor_down;
     blobs_ = std::move(blobs), card_of_ = std::move(card_of);
     taken_.assign((size_t) n_layers_, 0);
     std::vector<uint8_t> away(blobs_.size());
@@ -197,7 +198,7 @@ void PeerPrompt::run() {
         const auto* ds = reinterpret_cast<const int*>(c.plan + slots_at);
         for (size_t b = 0; b < batches.size(); ++b) {
             const int g1 = b + 1 < batches.size() ? batches[b + 1].g0 : ng, p1 = b + 1 < batches.size() ? batches[b + 1].p0 : n;
-            peer_experts(dg + batches[b].g0, g1 - batches[b].g0, dp + batches[b].p0, c.x, c.scale, cap_, c.mid, c.out, s);
+            peer_experts(dg + batches[b].g0, g1 - batches[b].g0, dp + batches[b].p0, c.x, c.scale, cap_, c.mid, c.out, s, colmajor_down_);
             peer_sum(ds, k_, c.out, batches[b].p0, p1, c.sum, rows, s);
         }
         must(cudaMemcpyAsync(part_h_, c.sum, (size_t) rows * kPeerLatent * 4, cudaMemcpyDeviceToHost, s), "the sums out");

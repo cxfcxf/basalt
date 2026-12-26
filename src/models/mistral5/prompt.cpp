@@ -728,7 +728,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     if (reused)
         basalt::log::info("basalt mistral5", "prompt path: reading %d experts from the unused %llu MiB of the loan", reused,
                           (unsigned long long) (untouched >> 20));
-    if (peers_->on() && !peers_->place(std::move(there), std::move(card_of), err)) {
+    if (peers_->on() && !peers_->place(std::move(there), std::move(card_of), err, tier->sparse_down())) {
         free_all();
         return false;
     }
