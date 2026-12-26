@@ -10,6 +10,9 @@ DsparkDrafter::DsparkDrafter(std::unique_ptr<Impl> i) : p_(std::move(i)) {}
 DsparkDrafter::~DsparkDrafter() {
     const Impl& d = *p_;
     if (d.blocks == 0) return;
+    if (d.adapt)
+        basalt::log::info("basalt deepseek41", "drafter experts: %.1f %% of what the full routers asked for was on the card, %llu moved in",
+                          d.want_total ? 100.0 * (double) d.want_held / (double) d.want_total : 0.0, (unsigned long long) d.swaps);
     basalt::log::info("basalt deepseek41", "drafter: %lld blocks, %.2f ms each (stages %.2f, head %.2f)", (long long) d.blocks,
                       (d.ms_body + d.ms_head) / (double) d.blocks, d.ms_body / (double) d.blocks, d.ms_head / (double) d.blocks);
 }
@@ -241,6 +244,10 @@ bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, s
         err = "dspark draft: window out of range";
         return false;
     }
+    if (d.torn) {
+        err = "dspark draft: an expert's move failed: load the model again";
+        return false;
+    }
     const std::vector<int64_t>& ring_pos = d.ring_pos[(size_t) w];
     n_out = std::clamp(n_out, 1, kT);
     // An abandoned block may still be reading the mapped host staging on d.st.
@@ -316,6 +323,7 @@ bool DsparkDrafter::draft_end(DsparkDraft& out, std::string& err) {
     ++d.blocks;
     d.ms_body += body;
     d.ms_head += all - body;
+    if (d.adapt && !d.follow(kT, err)) return false;
     out.n = d.n_out;
     out.drawn = d.block_drawn;
     out.pos = d.block_pos;
@@ -335,6 +343,10 @@ bool DsparkDrafter::draft_batch(const DsparkBatchItem* items, int count, DsparkD
     if (count <= 0) return true;
     core::OnDevice g(p_->device);
     Impl& d = *p_;
+    if (d.torn) {
+        err = "dspark draft_batch: an expert's move failed: load the model again";
+        return false;
+    }
     if (d.block_live) {
         const cudaError_t se = cudaStreamSynchronize(d.st);
         d.block_live = false;
@@ -423,6 +435,7 @@ bool DsparkDrafter::draft_batch(const DsparkBatchItem* items, int count, DsparkD
             d.blocks += S;
             d.ms_body += body;
             d.ms_head += all - body;
+            if (d.adapt && !d.follow(S * kT, err)) return false;
             for (int s = 0; s < S; ++s) {
                 const DsparkBatchItem& it = items[base + s];
                 DsparkDraft& o = out[base + s];
