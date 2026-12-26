@@ -90,8 +90,8 @@ static void early_experts() {
     }
     CHECK(EarlyExperts::window(384, kStageExperts) == (size_t) (2 * kStageExperts));
     CHECK(EarlyExperts::window(384, 12) == (size_t) (12 + kStageExperts));
-    CHECK(EarlyExperts::window(20, kStageExperts) == 20u);
-    CHECK(EarlyExperts::window(10, -1) == 10u);
+    CHECK(EarlyExperts::window(kStageExperts / 2, kStageExperts) == (size_t) (kStageExperts / 2));
+    CHECK(EarlyExperts::window(kStageExperts / 2, -1) == (size_t) (kStageExperts / 2));
 }
 
 static void cpu_small() {
@@ -156,18 +156,18 @@ static void file_predictions() {
     };
     CHECK(predict(kShortPrompt - 1, 32, {1}).empty());
     CHECK(predict(kHomeChunk, 0, {1}).empty());
-    CHECK(predict(kShortPrompt, 32, {}).size() == 8);
-    CHECK(predict(kHomeChunk / 2, 32, {}).size() == 16);
-    CHECK(predict(kHomeChunk, 31, {}).size() == 31);
+    CHECK(predict(kShortPrompt, 32, {}).size() == (size_t) (kStageExperts / 4));
+    CHECK(predict(kHomeChunk / 2, 32, {}).size() == (size_t) (kStageExperts / 2));
+    CHECK(predict(kHomeChunk, kStageExperts - 1, {}).size() == (size_t) (kStageExperts - 1));
     CHECK(predict(kHomeChunk, 2, {1, 2, 3, 5}) == std::vector<int>({1, 3}));
     CHECK(predict(kHomeChunk, 5, {2, 9, 61, 62}) == std::vector<int>({9, 61, 63, 59, 57}));
     // Count only complete row intervals. Stop before consulting the ranking if the padded stage fills.
     constexpr int step = kHomeChunk / kStageExperts;
-    CHECK(predict(kShortPrompt + step - 1, 32, {}).size() == 8);
-    CHECK(predict(kShortPrompt + step, 32, {}).size() == 9);
+    CHECK(predict(kShortPrompt + step - 1, 32, {}).size() == (size_t) (kStageExperts / 4));
+    CHECK(predict(kShortPrompt + step, 32, {}).size() == (size_t) (kStageExperts / 4 + 1));
     constexpr uint64_t page = 4096, slot = page + 1;
     const auto stage = file_stage(kStageExperts, slot, page);
-    CHECK(stage.stride == 3 * page && stage.places == 10);
+    CHECK(stage.stride == 3 * page && stage.places == kStageExperts * slot / (3 * page));
     std::vector<int> recent, issued;
     for (int e = 0; e < kStageExperts; ++e) recent.push_back(e);
     int lookups = 0;
@@ -180,8 +180,8 @@ static void file_predictions() {
     CHECK(issued.size() * stage.stride <= kStageExperts * slot);
     CHECK((issued.size() + 1) * stage.stride > kStageExperts * slot);
     const auto full = predict(kHomeChunk, 32, {1, 3, 63});
-    CHECK(full.size() == 32);
-    for (int e = 1; e < 64; e += 2) CHECK(std::count(full.begin(), full.end(), e) == 1);
+    CHECK(full.size() == (size_t) kStageExperts);
+    for (int e : full) CHECK(std::count(full.begin(), full.end(), e) == 1);
     int attempts = 0;
     prime_iq_experts(kHomeChunk, 31, {0, 7, 63}, 64, rank, [&](int) {
         ++attempts;
@@ -335,10 +335,16 @@ int main() {
         a.attn_fixed_bytes = 480 * MiB;
         Dims b = a;
         b.elastic_prefill = true;
-        for (int cap : {256, 512, 1024, 8192, 16384})
+        for (int cap : {256, 512, 1024, 16384})
             CHECK(workspace_bytes(b, cap) == workspace_bytes(a, cap));
-        for (int cap : {2048, 4096}) CHECK(engram_scratch_rows(cap) <= cap * b.n_used);
-        CHECK(launch_rows(b, 4096) == 4096 && launch_rows(b, 2048) == 6144);
+        for (int cap : {2048, 4096, 8192}) CHECK(engram_scratch_rows(cap) <= cap * b.n_used);
+        CHECK(launch_rows(b, 8192) == 8192 && launch_rows(b, 4096) == 4096 && launch_rows(b, 2048) == 6144);
+        CHECK(workspace_bytes(b, 8192) < workspace_bytes(a, 8192));
+        // the home chunk serves whole chunks up to where the caches' growth takes its room, or every row
+        const auto until = [](int most) { return [most](int k) { return k <= most; }; };
+        CHECK(wide_rows(658410, 8192, until(658410)) == 658410 && wide_rows(658410, 8192, until(440000)) == 434176);
+        CHECK(wide_rows(658410, 8192, until(658409)) == 80 * 8192 && wide_rows(658410, 8192, until(8191)) == 0);
+        CHECK(wide_rows(8192, 8192, until(100)) == 0 && wide_rows(8193, 8192, until(8192)) == 8192);
         CHECK(shared_attn_bytes(b, 4096) == 416 * MiB && shared_attn_bytes(b, 2048) == 0);
         CHECK(workspace_bytes(a, 4096) - workspace_bytes(b, 4096) ==
               416 * MiB + fixed_bytes(a, 4096) - fixed_bytes(b, 4096));

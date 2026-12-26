@@ -281,6 +281,7 @@ private:
     bool make_prefill_fit(int tokens, std::string& err, int64_t rows_after = 0, bool text_prompt = true);
     uint64_t prefill_lend_bytes(int tokens, int64_t rows_after = 0, bool text_prompt = true) const;
     bool dual_prompt_ok(int tokens, int cap, int64_t rows_after, bool text_prompt) const;
+    int wide_rows(int64_t pos, int n, int plan_tokens);
     void lend_tiers(uint64_t need_bytes = 0);
     bool ensure_positions(int64_t positions, std::string& err);
     model::Result prompt_failed(const std::string& err, model::Status status = model::Status::Error);
