@@ -56,6 +56,29 @@ int main() {
     CHECK(cache_bytes(1000000, ratios, F8) < 3ull * 184 * 1000000 + 368ull * 1000000 + 16384);
     CHECK(cache_bytes(1000000, ratios, F16) > 3ull * 640 * 1000000 + 1280ull * 1000000 - 16384);
     CHECK(cache_bytes(1000000, ratios, F16) < 3ull * 640 * 1000000 + 1280ull * 1000000 + 16384);
+    // Peer mode, one routed expert slot per layer can be lent. Keep the six-slot
+    // startup check and leave the full-context KV size unchanged.
+    {
+        constexpr uint64_t MiB = 1ull << 20;
+        const uint64_t full = context_bytes(kNative, ratios, F8);
+        const uint64_t fixed = workspace_bytes(kNative) + cache_bytes(0, ratios, F8);
+        const uint64_t one = 556 * MiB;
+        const uint64_t room = (4740 - 896) * MiB;
+        const uint64_t start = copy_kv_reserve(full, fixed, one);
+        CHECK((room - full) / one == 5 && (room - start) / one == 6);
+        CHECK(start + one == full);
+        CHECK(copy_kv_reserve(full, fixed, 0) == full);
+        CHECK(copy_kv_reserve(full, fixed, full) == fixed);
+        CHECK(copy_kv_reserve(fixed, fixed, one) == fixed);
+        CHECK(copy_kv_reserve(0, fixed, one) == 0);
+    }
+    // A successful KV allocation can still leave too little for the cold graphs.
+    CHECK(needs_graph_room(0, 0));
+    CHECK(needs_graph_room(100ull << 20, 0));
+    CHECK(!needs_graph_room(708ull << 20, 0));
+    CHECK(needs_graph_room(1, 2));
+    CHECK(needs_graph_room(kGraphRoom + 7, 8));
+    CHECK(!needs_graph_room(kGraphRoom + 8, 8));
     CHECK(cache_bytes(0, {}, F8) == 0);
     CHECK(cell_format(F8) == 1 && cell_format(F16) == 0);
     CacheFormat f = F16;

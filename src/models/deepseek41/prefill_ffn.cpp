@@ -129,6 +129,11 @@ bool PrefillFfnImpl::init(std::string& err) {
     }
     const size_t K = (size_t) g_.n_used, n = (size_t) g_.n_embd;
     max_rows_ = prefillp::stage_rows(K, cap_, g_.n_expert);
+    if (m_.tiers().elastic_prefill) {
+        const auto dims = m_.prompt_dims();
+        compact_ = prefillp::compact(dims, cap_);
+        max_rows_ = prefillp::launch_rows(dims, cap_);
+    }
     const size_t E = (size_t) cap_ * K, R = (size_t) max_rows_, ff = (size_t) g_.n_ff_exp;
     const size_t bnd_cap = 2 * (size_t) g_.n_expert + 16;
     // the largest q8 buffer either product reads; xq_tok_ holds the chunk's quantized inputs once per layer.

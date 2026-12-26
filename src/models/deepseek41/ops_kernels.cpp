@@ -311,7 +311,7 @@ bool KernelOps::attention_batch(int il, int64_t pos0, int n_tokens, const int32_
     return batch_->run(il, pos0, n_tokens, x, out, stream, err);
 }
 
-bool KernelOps::open_batch(int max_tokens, std::string& err) {
+bool KernelOps::open_batch(int max_tokens, std::string& err, void* scratch) {
     close_batch();
     core::OnDevice here(dev_);   // the batch attention's workspaces live on this card
     AttnCaches c;
@@ -327,7 +327,7 @@ bool KernelOps::open_batch(int max_tokens, std::string& err) {
     c.adapter = &adapter_;
     auto& shared = m_.shared_attn_batch(card_);
     int& shared_cap = m_.shared_attn_batch_cap(card_);
-    const bool cacheable = prefillp::attn_batch_cacheable(max_tokens);
+    const bool cacheable = prefillp::attn_batch_cacheable(max_tokens) && !scratch;   // lent scratch is the read's
     const bool shared_idle = !shared || shared.use_count() == 1;
     if (cacheable && shared && shared_idle && shared_cap >= max_tokens) {
         shared->rebind(c);
@@ -338,7 +338,7 @@ bool KernelOps::open_batch(int max_tokens, std::string& err) {
         shared.reset();
         shared_cap = 0;
     }
-    std::shared_ptr<AttnBatch> fresh = make_attn_batch(m_, c, max_tokens, ctx_, err);
+    std::shared_ptr<AttnBatch> fresh = make_attn_batch(m_, c, max_tokens, ctx_, err, scratch);
     if (!fresh) return false;
     if (cacheable && !shared) {
         shared = fresh;
@@ -605,8 +605,10 @@ core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
     // the caches of one full-context conversation grow into the reserve beside the copies (the slots' caches beside it
     // come from the KV pool as they grow, the tier giving its copies way); a prompt borrows the copies; a card of a
     // split counts only its own layers' caches, and the image encoder opens with the first card's tier alone
-    r.copies = caches + mod_room;
-    r.caches = caches;
+    r.caches = copy_kv_reserve(card, caches);
+    r.copies = r.caches + mod_room;
+    // the elastic cache lends copies back at a window boundary, so the module room also covers the RAM tier's mapping
+    r.copies_hold_map = tiers_.elastic_expert_cache && card == 0 && gpus_.mode == program::GpuMode::Peer;
     // beside the homes a prompt keeps the full context's caches and a kHomeChunk chunk, and a shorter prompt (whose
     // caches are small) the largest chunk the context allows
     const uint64_t prompt_room = std::max(caches + prefillp::workspace_bytes(d, prefillp::kHomeChunk),

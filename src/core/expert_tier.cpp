@@ -167,7 +167,8 @@ bool ExpertTier::probe_open(const Reserve& reserve, float* h_rows, uint64_t plan
         }
     }
     auto main_room = [&](uint64_t room) { return room > pin_map_reserve ? room - pin_map_reserve : 0; };
-    p.copies = copies_in(p, main_room(free_b + floor_credit(p, reserve.copies)));
+    const uint64_t copies_free = free_b + floor_credit(p, reserve.copies);
+    p.copies = copies_in(p, reserve.copies_hold_map ? copies_free : main_room(copies_free));
     p.main_homes = main_homes_in(p, main_room(free_b + floor_credit(p, reserve.homes)));
     start_floor_ = free_floor_ = p.vram_floor;
     if (s_.expert_cache > 0) {

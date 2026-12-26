@@ -57,6 +57,8 @@ void swiglu_interleaved_clamped_f16(const float* gu, uint16_t* h, int64_t rows, 
 class PrefillFfn {
 public:
     virtual ~PrefillFfn() = default;
+    /// During elastic prefill the routed rows and the five Engram streams form one allocation.
+    virtual float* shared_rows() const { return nullptr; }
     /// Start a bounded set of file reads while the layer computes attention.
     virtual bool prime_files(int layer, int rows, std::string& err) = 0;
     /// Starts async D2H of router `ids` on a side stream right after the router kernel on `stream`, and primes the
