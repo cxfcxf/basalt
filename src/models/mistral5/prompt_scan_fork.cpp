@@ -15,7 +15,7 @@ namespace basalt::models::mistral5 {
 
 bool PromptPath::alloc_scan_fork(bool protect, uint64_t loan_pool, uint64_t margin, uint64_t& untouched, std::string& err) {
     untouched = loan_pool;
-    if (!inp_alias_ || boundary_ >= 0 || routed_) return true;   // opened for a routed read: no pass runs in these buffers
+    if (!inp_alias_ || boundary_ >= 0 || routed_ || peers_take(rows_)) return true;   // a routed read runs no pass here; with peer rows the experts wait for both cards
     const Geometry& g = m_.geo();
     const uint64_t xq_b = ExpertBufs::hidden_bytes(g, rows_);
     const uint64_t ex_b = (uint64_t) rows_ * g.n_used * g.n_latent * sizeof(float);

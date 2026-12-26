@@ -8,6 +8,7 @@
 // product's MXFP8 rows. The path's buffers and the staging are borrowed from the tier's copies while prompts are read
 // (ExpertTier::lend) and given back when the conversation decodes again (end).
 #pragma once
+#include "models/mistral5/peer_prompt.hpp"
 
 #include "models/mistral5/model.hpp"
 
@@ -17,6 +18,7 @@
 #include <cstdint>
 #include <future>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -70,6 +72,7 @@ public:
     static_assert(kMaxChunk == kRoutedRows, "a routed read's host room is sized for a whole chunk");
     static constexpr int kHomeChunk = 8192;   // the chunk held beside the tier and elastic KV (as DeepSeek/ERNIE hold 8192)
     static constexpr int kMinChunk = 512;
+    static constexpr int kPeerRows = 8192;    // the widest read whose rows go to the second card's experts
     static constexpr uint64_t kStageRoom = 32ull << 20;   // beside the staging's own bytes: its zeroed page and the allocation's granule
     static constexpr uint64_t kMargin = 256ull << 20;     // beside the path's own bytes: the products' launch scratch
 
@@ -97,6 +100,10 @@ public:
     int pass_cap() const { return (int) pass_streams_.size(); }
     /// The most chunks of a read handed to the path at once, so at most that many rows (times kMaxChunk) to begin().
     int pass_limit() const { return kPassChunks; }
+    PeerPrompt& peers() { return *peers_; }
+    /// Whether the second card computes its own experts' rows in chunks of `rows` rows. A read longer than kPeerRows copies them in
+    /// once a pass instead, also where the room only gives chunks of kPeerRows; narrower chunks leave them where they are.
+    bool peers_take(int rows) const { return peers_->on() && (rows < kPeerRows || (rows == kPeerRows && !long_read_)); }
     /// A short last piece of a read, of at most kTailRides rows, rides in the read's last pass as one more chunk with a stream
     /// of its own, sized to it (a chunk of the pass limit would be a whole sweep of the staging for a few rows). `rows` is that
     /// piece (0: none); set before begin() so that it lends the room, and before the read's passes are planned.
@@ -166,7 +173,7 @@ public:
     void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st, bool lat_ready = false);
     /// The CPU's rows of a routed read into `out` (after experts(), before the rows are combined). Nothing otherwise.
     void cpu_merge(float* out, cudaStream_t st);
-    // A routed read: at most a chunk of rows, every expert off the card in RAM, no second card. Copying in all of them costs the
+    // A routed read: at most a chunk of rows, every expert off the cards in RAM. Copying in all of them costs the
     // same for any read, and most take a few rows of a short one. So each layer's choices come back to the host first: the
     // experts with the most rows are copied in, the CPU pool computes the others from their RAM copies as it does a window's,
     // split so that the link and the pool end together. The staging holds what one layer copies in and the tier keeps its
@@ -208,6 +215,7 @@ private:
 
     Mistral5Model& m_;
     std::unique_ptr<Work> w_;
+    bool long_read_ = false;   ///< the open buffers are for a read of more than kPeerRows rows
     cudaStream_t copy_ = nullptr;
     cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
@@ -216,6 +224,7 @@ private:
     int64_t boundary_ = -1;   // mapped expert arena before a prompt inside an external loan
     bool began_ = false;
     int rows_ = 0;                      // the open buffers' rows
+    std::optional<PeerPrompt> peers_{std::in_place};
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
     // the buffers of the products
     int32_t *bounds1_ = nullptr, *blk1_ = nullptr;   // {0, rows} and its GEMM blocks, for plan_rows_ rows
