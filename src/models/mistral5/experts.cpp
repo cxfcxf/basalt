@@ -643,6 +643,8 @@ void TierExperts::ring(int l, int rows, const float* x, cudaStream_t stream) {
 
 bool TierExperts::peer() const { return impl_->tier->peer() != nullptr; }
 
+bool TierExperts::peer_direct() const { return impl_->pd != nullptr; }
+
 void TierExperts::ring_peer(int l, int rows, const float* x, const int32_t* ids, cudaStream_t stream) {
     Impl& p = *impl_;
     moe_ring(ids, rows, p.k, p.d_tab + p.tab_n() + (size_t) l * p.n_expert, x, p.width, l, p.x_dev, p.ids_dev, p.bell_dev,

@@ -331,7 +331,7 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
                          bool overlap) {
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
     if (w.prompt_rows(rows)) prompt_->cpu_merge(w.ex_rows, stream_);   // the pool's rows of a routed read
-    const bool fused = !w.prompt_rows(rows) && ring && m_.experts()->off_card() && !m_.experts()->peer() &&
+    const bool fused = !w.prompt_rows(rows) && ring && m_.experts()->off_card() && !m_.experts()->peer_direct() &&
                        !m_.experts()->all_on_card() && k == 10 && LT == 768;
     if (w.prompt_rows(rows) && prompt_->peers().takes(mw.layer)) {
         PeerPrompt& peers = prompt_->peers();

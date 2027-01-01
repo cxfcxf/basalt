@@ -78,6 +78,8 @@ public:
     /// A drafter's layer (no log, no CPU pool): only the pairs of the experts a second card holds go through the doorbell,
     /// and merge_peer lays their rows in; the rows of the others off the cards are left as they were (zeroed).
     bool peer() const;
+    /// A second card that hands its rows to the main card itself. Without it they come back through the doorbell, like the RAM tier's.
+    bool peer_direct() const;
     void ring_peer(int l, int rows, const float* x, const int32_t* ids, cudaStream_t stream);
     void merge_peer(int l, int rows, const int32_t* ids, float* out, cudaStream_t stream);
     /// After the card's own pairs: the host's rows of layer l into `out` (row r * k + slot); then the event if l ends a group. While
