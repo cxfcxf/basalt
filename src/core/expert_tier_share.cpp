@@ -117,11 +117,13 @@ void ExpertTier::fill_share_rates() {
         }
     }
     rates_.assign((size_t) n_layers_, {});
-    const double rows0_cal = core::calibrate_rows_per_sec(main_dev, s_.n_embd, s_.n_ff);
+    // The FP16 test product is far slower than the quantized kernels, and not by the same factor on every card, so it
+    // prices only a card that reports no clock.
+    const double rows0_cal = r0.sm_hz > 0.0 ? 0.0 : core::calibrate_rows_per_sec(main_dev, s_.n_embd, s_.n_ff);
     for (size_t card = 0; card < blocks_.lo.size() && card < peers_.size(); ++card) {
         const int peer_dev = peers_[card]->device();
         core::DeviceRates r1 = core::device_rates(peer_dev);
-        const double rows1_cal = core::calibrate_rows_per_sec(peer_dev, s_.n_embd, s_.n_ff);
+        const double rows1_cal = r1.sm_hz > 0.0 ? 0.0 : core::calibrate_rows_per_sec(peer_dev, s_.n_embd, s_.n_ff);
         // No driver-reported link (integrated GPUs): device_rates leaves
         // link_bytes 0 and plan_stq_peer_split early-returns (no re-pricing
         // ever). Measure the card's host<->device copy rate instead so the
